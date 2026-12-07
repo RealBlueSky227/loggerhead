@@ -60,6 +60,7 @@ try{
   });
   if(allowedSimulation){
     await page.getByRole('button',{name:'Config',exact:true}).click();
+    await page.getByRole('button',{name:'Dosing',exact:true}).click();
     const pump=page.locator('[data-pump="dose1"]');
     await summarize('normal_mock_calibration',async()=>{
       await pump.getByRole('button',{name:'Run Calibration',exact:true}).click();

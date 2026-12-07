@@ -311,7 +311,7 @@ def test_history_busy_returns_actionable_error(monkeypatch) -> None:
 
 
 def test_dashboard_save_config_merges_sensor_drafts_and_shows_acknowledgement() -> None:
-    assert "payload.sense_ports = sensorDrafts.map(portForSave)" in INDEX_HTML
+    assert "payload.sense_ports = mergePortDrafts(payload.sense_ports)" in INDEX_HTML
     assert "Config saved at" in INDEX_HTML
     assert "Sensor changes saved with config." in INDEX_HTML
 

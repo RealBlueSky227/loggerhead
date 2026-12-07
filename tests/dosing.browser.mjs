@@ -60,6 +60,7 @@ try {
   await page.goto(base);
   await page.waitForSelector("#heartbeatDot.ok");
   await page.getByRole("button",{name:"Config",exact:true}).click();
+  await page.getByRole("button",{name:"Dosing",exact:true}).click();
   const pump=page.locator('[data-pump="dose1"]');
   await pump.getByLabel("Dose speed (step/s)",{exact:true}).fill("1000");
   await pump.getByLabel("Pump name",{exact:true}).fill("Alkalinity");

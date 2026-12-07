@@ -93,7 +93,7 @@ class ATOJournal:
 @dataclass
 class Refill:
     profile: ATOProfile
-    fingerprint: Any
+    config_generation: int
     stop: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     started: float = 0.0
@@ -123,6 +123,7 @@ class ATOManager:
         self._watch_thread: threading.Thread | None = None
         self._control_seen = 0.0
         self._transitioning = False
+        self.config_generation = 0
         self.blocked_pumps: set[str] = set()
         for row in self.journal.recover():
             self._latch(row['profile_id'], row['reason'])
@@ -176,10 +177,6 @@ class ATOManager:
                 state.water_levels[key] = LevelState.UNKNOWN
         return state
 
-    def fingerprint(self) -> Any:
-        config = self.service.config
-        return config.ato, config.steppers, config.equipment, config.sense_ports, config.water_level_sensors
-
     def tick(self, now: float | None = None) -> None:
         service = self.service
         self._control_seen = time.monotonic()
@@ -220,7 +217,7 @@ class ATOManager:
                             with service._state_lock:
                                 service.state.ato.setdefault(profile.id, ATOState(profile.id)).waiting_reason = str(exc)
                             continue  # No queue: next tick must revalidate the live sensors.
-                    job = Refill(copy.deepcopy(profile), copy.deepcopy(self.fingerprint()))
+                    job = Refill(copy.deepcopy(profile), self.config_generation)
                     if profile.actuator_device_type == 'stepper':
                         job.pump = copy.deepcopy(service._stepper_profile(profile.assigned_actuator))
                     self.jobs[profile.id] = job
@@ -240,7 +237,7 @@ class ATOManager:
         service = self.service
         if service._stop.is_set():
             return "Controller shutdown interrupted refill.", True
-        if self._transitioning or job.fingerprint != self.fingerprint():
+        if self._transitioning or job.config_generation != self.config_generation:
             return "Configuration changed during refill; reset required.", True
         if time.monotonic()-self._control_seen > self.CONTROL_TIMEOUT:
             return "Control loop heartbeat expired.", True
@@ -468,6 +465,7 @@ class ATOManager:
 
     def quiesce(self, reason: str) -> None:
         self._transitioning = True
+        self.config_generation += 1
         jobs = list(self.jobs.copy().values())
         for job in jobs:
             self.cancel(job, reason, True)

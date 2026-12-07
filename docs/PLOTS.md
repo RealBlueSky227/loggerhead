@@ -9,6 +9,19 @@ Plots opens. The default Plotly cloud-sharing button is removed.
 
 ## Runtime boundaries
 
+Open **Plots**, expand **Readings**, and check the sensors or equipment you
+want to compare. **Time range** selects how much history to fetch. The slider
+zooms within that history, and **Refresh** gets newer samples. Temperature,
+water level and other measurement groups use acquisition data. Equipment
+shows the recorded on/off state. Periodic snapshots are controller samples
+taken on the database logging interval.
+
+SensePort history follows the physical port and measurement kind. Renaming a
+sensor changes the chart label and preserves the selection and earlier points.
+Removing the sensor moves its series to **Previously configured**. Putting the
+same kind of sensor back on that port continues the existing series. Historical
+data does not identify individual probes or retain their past display names.
+
 - `loggerhead/static/plots.mjs` owns selection, fetching, Plotly traces, loading
   states, and rendering. Normal dashboard refresh never invokes plot code.
 - Selections use browser local storage. Catalog changes preserve remaining

@@ -1464,6 +1464,7 @@ class BinaryLevelSensor:
         self.bcm_pin = bcm_pin
         self.invert = invert
         self.simulation = simulation
+        self._gpio = None
 
     def read_state(self) -> LevelState:
         if self.simulation:
@@ -1472,13 +1473,20 @@ class BinaryLevelSensor:
             try:
                 import RPi.GPIO as GPIO  # type: ignore
 
-                GPIO.setmode(GPIO.BCM)
-                GPIO.setup(self.bcm_pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+                if self._gpio is None:
+                    GPIO.setmode(GPIO.BCM)
+                    GPIO.setup(self.bcm_pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+                    self._gpio = GPIO
                 raw = bool(GPIO.input(self.bcm_pin))
             except Exception as exc:
                 raise HardwareUnavailable(f"GPIO read failed on BCM {self.bcm_pin}: {exc}") from exc
         submerged = not raw if self.invert else raw
         return LevelState.SUBMERGED if submerged else LevelState.DRY
+
+    def close(self) -> None:
+        if self._gpio is not None:
+            self._gpio.cleanup(self.bcm_pin)
+            self._gpio = None
 
 
 class PigpioResourceCoordinator:

@@ -17,7 +17,8 @@ export function loadPlotly() {
 }
 
 export function defaultSelection(catalog) {
-  const first = catalog.find(item => item.stream.startsWith("temperature.")) ||
+  const first = catalog.find(item => item.stream.startsWith("temperature.sense_port_") && !item.archived) ||
+    catalog.find(item => item.stream.startsWith("temperature.") && !item.archived) ||
     catalog.find(item => item.kind === "numeric") || catalog[0];
   return first ? [first.stream] : [];
 }
@@ -91,7 +92,7 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
     }
     const axis = [...groups.keys()].indexOf(key) + 1;
     traces.push({
-      type: "scatter", name: stream, uid: stream,
+      type: "scatter", name: metadata.get(stream)?.label || stream, uid: stream,
       x: points.map(point => new Date(point.ts * 1000).toISOString()),
       customdata: points.map(point => hoverTime.format(point.ts * 1000)),
       y: categorical ? labels : points.map(point => point.value),
@@ -134,6 +135,7 @@ export function createPlotsController({
   document: doc, fetch: request, storage, plotlyLoader = loadPlotly, now = Date.now,
 }) {
   const select = doc.getElementById("plotStream");
+  const summary = doc.getElementById("plotSummary");
   const range = doc.getElementById("lookback");
   const chart = doc.getElementById("plot");
   const message = doc.getElementById("plotMessage");
@@ -152,7 +154,9 @@ export function createPlotsController({
     chart.setAttribute("aria-busy", String(kind === "loading"));
   }
   function saveSelection() {
-    selected = [...select.selectedOptions].map(option => option.value);
+    selected = [...select.querySelectorAll("input:checked")].map(input => input.value);
+    const labels = selected.map(key => catalog.find(item => item.stream === key)?.label || key);
+    summary.textContent = labels.length ? `Readings (${labels.length}) · ${labels.slice(0,2).join(", ")}${labels.length > 2 ? "…" : ""}` : "Choose readings";
     try { storage?.setItem(STORAGE_KEY, JSON.stringify(selected)); } catch { /* Optional persistence. */ }
   }
   async function updateTimeTicks() {
@@ -182,20 +186,31 @@ export function createPlotsController({
     const body = await json("/api/history/streams", signal);
     if (signal.aborted) return;
     const next = [...body.streams].sort((a, b) => a.stream.localeCompare(b.stream));
-    const hash = JSON.stringify(next.map(item => [item.stream, item.kind, item.unit]));
+    const hash = JSON.stringify(next.map(item => [item.stream, item.kind, item.unit, item.group, item.label, item.archived]));
     catalog = next;
     catalogExpires = now() + CATALOG_TTL_MS;
     if (hash === catalogHash) return;
     const wanted = selected === null || (selected.length && !catalog.some(item => selected.includes(item.stream))) ?
       defaultSelection(catalog) : selected;
-    const options = catalog.map(item => {
-      const option = doc.createElement("option");
-      option.value = item.stream;
-      option.textContent = `${item.stream}${item.unit ? ` (${item.unit})` : ""}`;
-      option.selected = wanted.includes(item.stream);
-      return option;
-    });
-    select.replaceChildren(...options);
+    const groups = new Map();
+    for (const item of catalog) {
+      const group = item.group || item.stream.split(".")[0];
+      const title = item.archived ? `Previously configured · ${group}` : group;
+      if (!groups.has(title)) {
+        const fieldset = doc.createElement("fieldset"), legend = doc.createElement("legend");
+        legend.textContent = title;
+        fieldset.append(legend);
+        groups.set(title, fieldset);
+      }
+      const label = doc.createElement("label"), input = doc.createElement("input");
+      input.type = "checkbox";
+      input.value = item.stream;
+      input.checked = wanted.includes(item.stream);
+      label.title = item.stream;
+      label.append(input, `${item.label || item.stream}${item.unit ? ` (${item.unit})` : ""}`);
+      groups.get(title).append(label);
+    }
+    select.replaceChildren(...groups.values());
     catalogHash = hash;
     if (catalog.length || selected !== null) saveSelection();
   }
@@ -232,8 +247,8 @@ export function createPlotsController({
         }
         await updateTimeTicks();
         if (id !== generation || signal.aborted) return;
-        const empty = !selection.length ? (catalog.length ? "Select one or more streams." : "No historical streams recorded yet.") :
-          "No data points found in this time range.";
+        const empty = !selection.length ? (catalog.length ? "Open Choose readings and select a sensor or device." : "No readings have been recorded yet.") :
+          "No readings in this time range. Try a longer range or another sensor.";
         state(figure.points ? "ready" : "empty", figure.points ? `${figure.points} points loaded.` : empty);
       });
       await renderQueue;

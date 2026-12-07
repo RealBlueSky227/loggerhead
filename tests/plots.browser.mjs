@@ -45,7 +45,13 @@ try {
   assert.equal(calls.filter(url => url.includes("plotly-basic")).length, 0);
   await page.getByRole("button", {name: "Plots", exact: true}).click();
   await page.waitForSelector('#plot[data-state="ready"]');
-  await page.selectOption("#plotStream", ["temperature.water", "ph.probe", "analog.voltage", "water.level", "equipment.ac1"]);
+  await page.locator("#plotSummary").click();
+  async function chooseReadings(streams) {
+    for (const input of await page.locator("#plotStream input").all()) {
+      await input.setChecked(streams.includes(await input.inputValue()));
+    }
+  }
+  await chooseReadings(["temperature.water", "ph.probe", "analog.voltage", "water.level", "equipment.ac1"]);
   await page.waitForFunction(() => document.getElementById("plot").data?.length === 5);
   const chart = () => page.evaluate(() => {
     const element = document.getElementById("plot");
@@ -55,10 +61,10 @@ try {
   assert.equal((await chart()).traces, 5);
   assert.equal(await page.locator("#plot .cartesianlayer").first().locator(".scatterlayer .trace").count(), 5);
   const counts = calls.filter(url => url.includes("/api/history")).length;
-  await page.locator("#plotStream option").first().evaluate(element => { element.dataset.identity = "preserved"; });
+  await page.locator("#plotStream input").first().evaluate(element => { element.dataset.identity = "preserved"; });
   await page.waitForTimeout(4300);
   assert.equal(calls.filter(url => url.includes("/api/history")).length, counts);
-  assert.equal(await page.locator("#plotStream option").first().getAttribute("data-identity"), "preserved");
+  assert.equal(await page.locator("#plotStream input").first().getAttribute("data-identity"), "preserved");
   await page.evaluate(async () => {
     const chart = document.getElementById("plot"), data = chart.data[0].x;
     await window.Plotly.relayout(chart, {"xaxis.range": [data[2], data[10]], "xaxis.autorange": false});
@@ -116,7 +122,7 @@ try {
   const fallPoints = [{ts: Date.parse("2026-11-01T05:30:00Z")/1000, value: 78, unit: "F"},
     {ts: Date.parse("2026-11-01T06:30:00Z")/1000, value: 79, unit: "F"}];
   await page.route("**/api/history?**", route => route.fulfill({json: {"temperature.water": fallPoints}}));
-  await page.selectOption("#plotStream", ["temperature.water"]);
+  await chooseReadings(["temperature.water"]);
   await page.waitForFunction(() => document.getElementById("plot").data?.[0]?.x?.length === 2);
   await page.evaluate(() => window.Plotly.relayout(document.getElementById("plot"), {"xaxis.autorange": true}));
   await page.waitForFunction(() => {
@@ -139,6 +145,46 @@ try {
   }));
   await page.waitForFunction(() => document.getElementById("plot").layout.xaxis.ticktext.every(text => text.includes("EST")));
   assert.equal(calls.filter(url => url.includes("/api/history")).length, beforeZoom);
+  assert.deepEqual(errors, []);
+  // Exercise the real configuration endpoint, worker registry and SQLite
+  // catalog together. Only the fixture's temporary simulation is reachable.
+  const configTab = page.getByRole("button", {name: "Config", exact: true});
+  const port = page.locator('#sensePorts [data-port="1"]');
+  await configTab.click();
+  await port.locator("summary").click();
+  const save = async () => {
+    const response = page.waitForResponse(r => r.url().endsWith("/api/config") && r.request().method() === "POST");
+    await page.locator("#saveConfig").click();
+    const body = await (await response).json();
+    assert.equal(body.ok, true, body.message);
+    await page.waitForFunction(() => !document.getElementById("config").inert);
+    return body.config.sense_ports[0];
+  };
+  await port.getByLabel("Device", {exact:true}).selectOption("analog");
+  await port.getByLabel("Name", {exact:true}).fill("Sump voltage");
+  await port.getByLabel("Scale", {exact:true}).fill("2");
+  assert.equal((await save()).name, "Sump voltage");
+  await port.getByLabel("Name", {exact:true}).fill("Return voltage");
+  await page.waitForTimeout(2200);
+  assert.equal((await save()).name, "Return voltage");
+  await port.getByLabel("Device", {exact:true}).selectOption("empty");
+  assert.equal(await port.getByLabel("Name", {exact:true}).count(), 0);
+  await page.locator("#cancelConfig").click();
+  assert.equal(await port.getByLabel("Name", {exact:true}).inputValue(), "Return voltage");
+  await port.getByLabel("Device", {exact:true}).selectOption("empty");
+  const empty = await save();
+  assert.equal(empty.name, "");
+  assert.equal(empty.analog_scale, 1);
+  const status = await (await page.request.get(`http://127.0.0.1:${address.port}/api/status`)).json();
+  assert.equal("sense_port_1_analog" in status.sensor_workers, false);
+  await page.reload();
+  await page.waitForSelector("#heartbeatDot.ok");
+  await configTab.click();
+  await port.locator("summary").click();
+  assert.match(await port.locator("summary").textContent(), /Port 1 · Empty/);
+  await port.getByLabel("Device", {exact:true}).selectOption("binary");
+  assert.equal(await port.getByLabel("Desired state for alerts").inputValue(), "submerged");
+  assert.equal(await port.getByLabel("Name", {exact:true}).inputValue(), "");
   assert.deepEqual(errors, []);
   assert.equal(calls.filter(url => url.startsWith("http") && new URL(url).hostname !== "127.0.0.1").length, 0);
   console.log("Browser checks passed: local assets, polling isolation, selection, multiple axes, zoom, pan, hover, PNG, desktop/mobile, errors, empty data, local timezone and DST.");

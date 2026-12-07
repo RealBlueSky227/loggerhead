@@ -253,6 +253,15 @@ INDEX_HTML = r"""<!doctype html>
     section[hidden] { display: none; }
     #plot { width: 100%; height: 520px; min-width: 0; }
     #plotStream { max-width: 100%; min-width: 220px; }
+    #plotStream { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); }
+    #plotStream fieldset { min-width: 0; border: 1px solid var(--line); border-radius: 6px; }
+    #plotStream label { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }
+    .settings-nav { margin: 16px 0; flex-wrap: wrap; }
+    .port-list { display: grid; gap: 6px; max-width: 900px; }
+    .port-list details { padding: 10px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+    summary { cursor: pointer; padding: 5px 0; }
+    #plotSources { margin: 12px 0; }
+    :focus-visible { outline: 2px solid var(--cold); outline-offset: 2px; }
     @media (max-width: 640px) { #plot { height: 560px; } #plotStream { width: 100%; } }
     textarea { width: 100%; min-height: 360px; background: #080d11; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
     .alarm { border-color: var(--warn); }
@@ -311,17 +320,21 @@ INDEX_HTML = r"""<!doctype html>
       <div id="alarms" class="grid"></div>
     </section>
     <section id="plots" hidden>
+      <h2>Reading history</h2>
+      <details id="plotSources"><summary id="plotSummary">Choose readings</summary>
+        <div id="plotStream" aria-label="Historical streams"></div>
+      </details>
       <div class="toolbar">
-        <select id="plotStream" multiple size="6" aria-label="Historical streams"></select>
-        <select id="lookback" aria-label="Time range">
+        <label>Time range <select id="lookback" aria-label="Time range">
           <option value="3600">1 hour</option>
           <option value="21600">6 hours</option>
           <option value="86400" selected>24 hours</option>
           <option value="604800">7 days</option>
-        </select>
+        </select></label>
         <button id="loadPlot">Refresh</button>
         <span id="plotMessage" class="message" role="status" aria-live="polite"></span>
       </div>
+      <p class="status-line">Select readings to compare them over time. Drag the handles below the chart to zoom. Times are local to this browser.</p>
       <div id="plot" aria-label="Telemetry history chart"></div>
     </section>
     <section id="diagnostics" hidden>
@@ -332,11 +345,25 @@ INDEX_HTML = r"""<!doctype html>
       <div id="events" class="grid"></div>
     </section>
     <section id="config" hidden>
+      <h2>Configuration</h2>
       <div class="toolbar">
         <button id="saveConfig">Save Config</button>
         <button id="cancelConfig" class="hollow">Cancel</button>
         <span id="configMessage" class="message" role="status" aria-live="polite"></span>
       </div>
+      <nav class="settings-nav" aria-label="Configuration sections">
+        <button data-settings="portsPanel" aria-pressed="true" class="active">Sense Ports</button>
+        <button data-settings="dosingPanel" aria-pressed="false">Dosing</button>
+        <button data-settings="atoPanel" aria-pressed="false">Automatic Top Off</button>
+        <button data-settings="advancedPanel" aria-pressed="false">Advanced</button>
+      </nav>
+      <section id="portsPanel">
+        <h3>Sense Ports</h3>
+        <p class="status-line">Choose a port to edit its sensor. Saving Empty clears its settings and keeps its recorded history.</p>
+        <div id="sensePortMessage" class="message" role="status"></div>
+        <div id="sensePorts" class="port-list"></div>
+      </section>
+      <section id="dosingPanel" hidden>
       <h2>Dosing Pump Configuration</h2>
       <div id="pumpConfig" class="grid"></div>
       <h2>Dosing Scheduler</h2>
@@ -344,19 +371,16 @@ INDEX_HTML = r"""<!doctype html>
       <div id="dosingSchedules"></div>
       <h3>Dosing History</h3>
       <div id="dosingHistory"></div>
+      </section>
+      <section id="atoPanel" hidden>
       <h2>Automatic Top Off</h2>
       <div class="toolbar"><button id="addATO">Add ATO</button><span id="atoConfigMessage" class="message" role="status"></span></div>
       <p class="status-line">SensePort Desired state controls alerts only. ATO uses its own start and stop thresholds.</p>
       <div id="atoConfig"></div>
       <h3>Refill History</h3>
       <div id="atoHistory"></div>
-      <h2>Sense Ports</h2>
-      <div class="toolbar">
-        <button id="cancelSensePorts" class="hollow">Cancel</button>
-        <span id="sensePortMessage" class="message"></span>
-      </div>
-      <div id="sensePorts" class="grid"></div>
-      <details><summary>Raw Config</summary><textarea id="configText" aria-label="Raw configuration"></textarea></details>
+      </section>
+      <section id="advancedPanel" hidden><h3>Raw configuration</h3><textarea id="configText" aria-label="Raw configuration"></textarea></section>
     </section>
   </main>
   <script>
@@ -367,6 +391,8 @@ INDEX_HTML = r"""<!doctype html>
     let sensorEditorDirty = false;
     let sensorDrafts = [];
     let lastSensePortHash = "";
+    let saveEpoch = 0;
+    let savingConfig = false;
     const $ = (id) => document.getElementById(id);
     const clone = (value) => JSON.parse(JSON.stringify(value));
     const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
@@ -379,6 +405,14 @@ INDEX_HTML = r"""<!doctype html>
     ];
     const LEVEL_OPTIONS = [["dry", "Dry"], ["low", "Low"], ["normal", "Normal"], ["high", "High"], ["submerged", "Submerged"], ["wet", "Wet"]];
     const EQUIPMENT_TYPES = [["heater", "Heater"], ["chiller", "Chiller"], ["fan", "Fan"], ["generic", "Generic"]];
+    document.querySelectorAll("[data-settings]").forEach(button => button.onclick = () => {
+      for (const item of document.querySelectorAll("[data-settings]")) {
+        const selected = item === button;
+        $(item.dataset.settings).hidden = !selected;
+        item.classList.toggle("active", selected);
+        item.setAttribute("aria-pressed", String(selected));
+      }
+    });
     document.querySelectorAll("[data-tab]").forEach(btn => btn.onclick = () => {
       document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("active", b === btn));
       ["dash","plots","diagnostics","config"].forEach(id => $(id).hidden = id !== btn.dataset.tab);
@@ -404,32 +438,39 @@ INDEX_HTML = r"""<!doctype html>
     };
     $("configText").oninput = () => { rawConfigDirty = true; setMessage("configMessage", "Unsaved raw config changes."); };
     $("saveConfig").onclick = async () => {
+      if (savingConfig || !status.config) return;
+      savingConfig = true;
+      ++saveEpoch;
+      $("config").inert = true;
       try {
         const saveButton = $("saveConfig");
         saveButton.disabled = true;
         saveButton.textContent = "Saving...";
         let payload = rawConfigDirty ? JSON.parse($("configText").value) : clone(status.config);
-        if (sensorEditorDirty) payload.sense_ports = sensorDrafts.map(portForSave);
+        if (sensorEditorDirty) payload.sense_ports = mergePortDrafts(payload.sense_ports);
         if (window.loggerheadDosing) payload = window.loggerheadDosing.mergeConfig(payload);
         if (window.loggerheadATO) payload = window.loggerheadATO.mergeConfig(payload);
         const result = await apiPost("/api/config", payload);
         status.config = result.config;
         status.sense_ports = result.config.sense_ports;
         status.steppers = result.config.steppers;
+        sensorEditorDirty = false;
         document.dispatchEvent(new CustomEvent("loggerhead:config-saved", {detail: result.config}));
         rawConfigDirty = false;
-        sensorEditorDirty = false;
         $("configText").value = JSON.stringify(result.config, null, 2);
         lastSensePortHash = "";
         loadSensePortDrafts(true);
         setMessage("configMessage", `Config saved at ${new Date((result.saved_at || Date.now() / 1000) * 1000).toLocaleTimeString()}.`, "ok");
         setMessage("sensePortMessage", "Sensor changes saved with config.", "ok");
-        await refresh();
       } catch (error) {
         setMessage("configMessage", error.message, "error");
       } finally {
+        savingConfig = false;
+        $("config").inert = false;
+        ++saveEpoch;
         $("saveConfig").disabled = false;
         $("saveConfig").textContent = "Save Config";
+        void refresh();
       }
     };
     $("cancelConfig").onclick = () => {
@@ -439,11 +480,7 @@ INDEX_HTML = r"""<!doctype html>
       document.dispatchEvent(new Event("loggerhead:config-canceled"));
       $("configText").value = JSON.stringify(status.config, null, 2);
       setMessage("configMessage", "Unsaved config changes canceled.");
-    };
-    $("cancelSensePorts").onclick = () => {
-      sensorEditorDirty = false;
-      loadSensePortDrafts(true);
-      setMessage("sensePortMessage", "Sensor changes canceled.");
+      setMessage("sensePortMessage", "");
     };
     async function apiPost(path, payload) {
       const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
@@ -514,10 +551,12 @@ INDEX_HTML = r"""<!doctype html>
       }
     }
     async function refreshStatus(signal) {
+      const epoch = saveEpoch;
       const response = await fetch("/api/status", {signal});
       if (!response.ok) throw new Error(`Status unavailable (${response.status}).`);
       const next = await response.json();
       if (!next.config || !next.heartbeat?.ok) throw new Error("Invalid backend status.");
+      if (savingConfig || epoch !== saveEpoch) return;
       status = next;
       lastStatusAt = Date.now();
       setHeartbeat(true, "Backend online");
@@ -581,7 +620,9 @@ INDEX_HTML = r"""<!doctype html>
       renderSensePorts();
     }
     function renderSensePorts() {
+      const openPorts = [...$("sensePorts").querySelectorAll("details[open]")].map(el => el.dataset.port);
       $("sensePorts").innerHTML = sensorDrafts.map(renderSensePort).join("");
+      for (const el of $("sensePorts").children) el.open = openPorts.includes(el.dataset.port);
     }
     function optionList(options, current) {
       return options.map(([value, label]) => `<option value="${value}" ${current === value ? "selected" : ""}>${esc(label)}</option>`).join("");
@@ -591,20 +632,19 @@ INDEX_HTML = r"""<!doctype html>
       return optionList(items, current || "");
     }
     function textField(port, key, label, type="text") {
-      return `<label><span>${esc(label)}</span><input type="${type}" value="${esc(port[key] ?? "")}" oninput="updatePortDraft(${port.number}, '${key}', this.value)"></label>`;
+      return `<label><span>${esc(label)}</span><input aria-label="${esc(label)}" type="${type}" value="${esc(port[key] ?? "")}" oninput="updatePortDraft(${port.number}, '${key}', this.value)"></label>`;
     }
     function selectField(port, key, label, options) {
-      return `<label><span>${esc(label)}</span><select onchange="updatePortDraft(${port.number}, '${key}', this.value)">${optionList(options, port[key])}</select></label>`;
+      return `<label><span>${esc(label)}</span><select aria-label="${esc(label)}" onchange="updatePortDraft(${port.number}, '${key}', this.value)">${optionList(options, port[key])}</select></label>`;
     }
     function checkboxField(port, key, label) {
       return `<label><span>${esc(label)}</span><input type="checkbox" ${port[key] ? "checked" : ""} onchange="updatePortDraft(${port.number}, '${key}', this.checked)"></label>`;
     }
     function renderSensePort(port) {
       const fields = [
-        textField(port, "name", "Name"),
         selectField(port, "device", "Device", DEVICE_OPTIONS),
-        textField(port, "check_frequency", "Check seconds", "number"),
       ];
+      if (port.device !== "empty") fields.push(textField(port, "name", "Name"), textField(port, "check_frequency", "Check every (seconds)", "number"));
       if (port.device === "ds18b20") {
         fields.push(
           textField(port, "target_temp", "Target F", "number"),
@@ -619,7 +659,8 @@ INDEX_HTML = r"""<!doctype html>
       }
       if (port.device === "hydros_triple" || port.device === "binary") {
         fields.push(
-          selectField(port, "desired_state", "Desired state", LEVEL_OPTIONS),
+          selectField(port, "desired_state", "Desired state for alerts", LEVEL_OPTIONS.filter(([value]) =>
+            (port.device === "binary" ? ["dry","submerged"] : ["dry","low","normal","high"]).includes(value) || value === port.desired_state)),
           textField(port, "alert_wait", "Alert delay seconds", "number"),
           textField(port, "alert_frequency", "Alert repeat seconds", "number"),
         );
@@ -638,16 +679,44 @@ INDEX_HTML = r"""<!doctype html>
           textField(port, "analog_offset", "Offset", "number"),
         );
       }
-      const mode = port.device === "ds18b20" ? "DS18B20 kernel 1-Wire" : port.device.replaceAll("_", " ");
-      return `<div class="card"><div class="label">Sense Port ${port.number}</div><div class="status-line">${esc(mode)}</div><div class="field-grid">${fields.join("")}</div></div>`;
+      return `<details data-port="${port.number}"><summary>${esc(portSummary(port))}</summary><div class="field-grid">${fields.join("")}</div></details>`;
+    }
+    function portSummary(port) {
+      const device = DEVICE_OPTIONS.find(([id]) => id === port.device)?.[1] || port.device;
+      return [`Port ${port.number}`, port.name, device].filter(Boolean).join(" · ");
     }
     function updatePortDraft(number, key, value) {
       const port = sensorDrafts.find(item => item.number === number);
       if (!port) return;
-      port[key] = value;
+      if (key === "device" && value !== port.device) {
+        Object.assign(port, clone(status.sense_port_defaults), {number, device: value});
+        if (value === "binary") port.desired_state = "submerged";
+      } else port[key] = value;
       sensorEditorDirty = true;
       setMessage("sensePortMessage", "Unsaved sensor changes.");
+      setMessage("configMessage", "Unsaved sensor changes.");
       if (key === "device") renderSensePorts();
+      if (key === "name") $("sensePorts").querySelector(`[data-port="${number}"] summary`).textContent = portSummary(port);
+      if (key === "name" || key === "device") document.dispatchEvent(new Event("loggerhead:port-draft"));
+    }
+    function mergePortDrafts(ports) {
+      const baseline = JSON.parse(lastSensePortHash);
+      const result = clone(ports);
+      for (const port of sensorDrafts) {
+        const base = baseline.find(item => item.number === port.number);
+        const next = portForSave(port);
+        const keys = Object.keys(next).filter(key => next[key] !== base[key]);
+        if (!keys.length) continue;
+        const target = result.find(item => item.number === port.number);
+        if (!target) throw new Error(`Port ${port.number} was removed while editing.`);
+        if (target.device !== base.device && target.device !== next.device) throw new Error(`Port ${port.number} changed device while editing. Cancel and review its settings.`);
+        const replaceDevice = next.device !== base.device;
+        for (const key of replaceDevice ? Object.keys(next) : keys) {
+          if (target[key] !== base[key] && target[key] !== next[key]) throw new Error(`Port ${port.number}: conflicting edits to ${key}. Cancel and review the saved configuration.`);
+          target[key] = next[key];
+        }
+      }
+      return result;
     }
     function portForSave(port) {
       const next = clone(port);
@@ -662,7 +731,7 @@ INDEX_HTML = r"""<!doctype html>
       $("silence").className = remaining > 0 ? "filled" : "hollow";
       $("silence").textContent = remaining > 0 ? `Silenced ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}` : "Silence";
     }
-    window.loggerheadConfigBridge = {getStatus: () => status};
+    window.loggerheadConfigBridge = {getStatus: () => status, getPortDrafts: () => sensorEditorDirty ? sensorDrafts : null};
     document.addEventListener("loggerhead:refresh-request", () => refresh());
     refresh(); setInterval(refresh, 2000);
   </script>

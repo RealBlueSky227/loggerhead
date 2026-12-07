@@ -493,6 +493,18 @@ def test_config_change_blocks_on_unstopped_worker(controller, monkeypatch):
         wait_for(lambda: not service.ato.jobs)
 
 
+def test_port_rename_preserves_active_refill_and_sensor_workers(controller):
+    controller.ato.tick()
+    wait_for(lambda: controller.state.equipment['ac1'].on)
+    job = controller.ato.jobs['topoff']
+    worker = controller._sensor_workers['sense_port_1_water']
+    controller.set_sense_port(1, {"name": "Sump optical"})
+    assert controller.ato.jobs['topoff'] is job
+    assert controller.ato._stop_condition(job) is None
+    assert controller._sensor_workers['sense_port_1_water'] is worker
+    assert controller.state.equipment['ac1'].on
+
+
 def test_status_api_and_reset_surface_real_ato_states(controller):
     import urllib.error
     import urllib.request

@@ -258,7 +258,7 @@ class NullOneWireOverlayClient:
 
     def release(self, gpio: int) -> OneWireOverlayResult:
         _validate_gpio(gpio)
-        return OneWireOverlayResult("release", gpio, ok=True, owned=False, safe_input=None)
+        return OneWireOverlayResult("release", gpio, ok=True, owned=False, safe_input=True)
 
     def status(self) -> OneWireOverlayResult:
         return OneWireOverlayResult("status", -1, ok=True)

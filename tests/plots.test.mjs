@@ -13,7 +13,13 @@ const point = (value, ts = 100) => ({value, ts, unit: ""});
 
 class Element extends EventTarget {
   options = []; value = "86400"; dataset = {}; style = {}; attributes = {}; replacements = 0;
-  get selectedOptions() { return this.options.filter(option => option.selected); }
+  children = [];
+  append(...items) { this.children.push(...items); }
+  querySelectorAll(selector) {
+    const inputs = this.options.flatMap(group => group.children.slice(1).map(label => label.children[0]));
+    return selector === "input:checked" ? inputs.filter(input => input.checked) : inputs;
+  }
+  get selectedOptions() { return this.querySelectorAll("input:checked"); }
   replaceChildren(...options) { this.options = options; ++this.replacements; }
   setAttribute(name, value) { this.attributes[name] = value; }
 }
@@ -131,7 +137,7 @@ test("selections persist across opens, dashboard polling, catalog refresh, and p
   await f.controller.open();
   const select = f.doc.getElementById("plotStream");
   assert.deepEqual(select.selectedOptions.map(option => option.value), ["temperature.water"]);
-  for (const option of select.options) option.selected = ["ph.probe", "water.level"].includes(option.value);
+  for (const input of select.querySelectorAll("input")) input.checked = ["ph.probe", "water.level"].includes(input.value);
   select.dispatchEvent(new Event("change"));
   await settle(() => f.renders.length === 2);
   const previousOptions = select.options;

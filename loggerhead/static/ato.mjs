@@ -16,7 +16,7 @@ export function validateATO(config) {
     if (!profile.id || ids.has(profile.id) || !profile.name?.trim()) throw new Error("ATO requires a name and unique ID.");
     ids.add(profile.id);
     const primary = sensors.find(s => s.id === profile.primary_level_sensor), backup = sensors.find(s => s.id === profile.backup_failsafe_sensor);
-    if (!primary || !backup) throw new Error("Select both configured water-level sensors.");
+    if (!primary || !backup) throw new Error(`ATO "${profile.name}" needs a configured ${primary ? "backup" : "primary"} water-level sensor. Reassign it or delete the profile in Automatic Top Off before saving.`);
     if (primary.sense_port === backup.sense_port) throw new Error("Primary and backup must use different physical SensePorts.");
     const levels = levelsFor(primary), start = profile.start_level || "dry", stop = profile.stop_level || levels[1];
     if (!levels.includes(start) || !levels.includes(stop) || levels.indexOf(start) >= levels.indexOf(stop)) throw new Error("Start threshold must be below the stop threshold.");
@@ -80,7 +80,7 @@ export function mountATO(doc, bridge, post) {
   const select=(row,key,label,items)=>`<label><span>${label}</span><select aria-label="${label}" data-key="${key}" data-id="${esc(row.id)}">${options(items,row[key])}</select></label>`;
   const field=(row,key,label,type="number")=>`<label><span>${label}</span><input aria-label="${label}" data-key="${key}" data-id="${esc(row.id)}" type="${type}" ${type==="number" ? 'step="any" min="0"' : ""} value="${esc(row[key])}"></label>`;
   function render() {
-    const config=status.config || {}, sensors=waterSensors(config);
+    const config=status.config || {}, sensors=waterSensors({...config, sense_ports:bridge.getPortDrafts?.() || config.sense_ports});
     root.innerHTML=model.rows.map(row=>{
       const levels=levelsFor(sensors.find(sensor=>sensor.id===row.primary_level_sensor));
       const shown={...row,stop_level:row.stop_level || levels[1]};
@@ -149,6 +149,7 @@ export function mountATO(doc, bridge, post) {
     if(changed || (!model.dirty && !root.contains(doc.activeElement) && hash!==catalogHash)){catalogHash=hash;render();}else runtime();
   }
   doc.addEventListener("loggerhead:status",event=>update(event.detail));
+  doc.addEventListener("loggerhead:port-draft",render);
   doc.addEventListener("loggerhead:config-saved",event=>{model.accept(event.detail);status={...status,config:event.detail};render();});
   doc.addEventListener("loggerhead:config-canceled",()=>{model.accept(bridge.getStatus().config);render();feedback("");});
   if(bridge.getStatus().config)update(bridge.getStatus());

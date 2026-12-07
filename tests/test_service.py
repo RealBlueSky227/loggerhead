@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 import pytest
 
-from loggerhead.config import ATOProfile, SensePortDevice
+from loggerhead.config import ATOProfile, SensePortDevice, SensePortProfile, load_config
 from loggerhead.drivers import HardwareFault, HardwareUnavailable, StepperRunResult
 from loggerhead.hardware import STEPPERS, AlarmPriority, DiagnosticHalt, EquipmentKind, LevelState
 from loggerhead.onewire import OneWireOverlayResult, OneWireTemperatureReading
@@ -167,6 +167,69 @@ def test_restart_reconciles_removed_sensor_alarms_without_losing_history(tmp_pat
     assert not restarted.state.alarms[alarm_id].active
     assert alarm_id not in restarted._active_audible_alarm_ids()
     assert any(item["stream"] == "temperature.sense_port_2_temperature" for item in restarted.history_streams())
+
+
+def test_empty_port_reset_survives_restart_and_preserves_history(tmp_path):
+    service = make_service(tmp_path)
+    service.set_sense_port(1, {"device": "ds18b20", "name": "Old heater probe", "target_temp": 80,
+                               "assigned_equipment": "ac1"})
+    service.set_equipment("ac1", True)
+    key = "sense_port_1_temperature"
+    service.store.log_value(f"temperature.{key}", 77, unit="F")
+    service._poll_temperature(time.time())
+    service.set_equipment("ac1", True)
+    service.set_sense_port(1, {"device": "empty"})
+    assert load_config(service.config_path).sense_ports[0] == SensePortProfile(1)
+    for collection in (service._sensor_workers, service.state.readings, service.state.sensor_health):
+        assert key not in collection
+    assert not service.state.equipment["ac1"].on
+    restarted = make_service(tmp_path)
+    assert not restarted.state.equipment["ac1"].on
+    by_id = {row["stream"]: row for row in restarted.history_streams()}
+    assert by_id[f"temperature.{key}"]["archived"]
+    restarted.set_sense_port(1, {"device": "ds18b20", "name": "Replacement"})
+    assert not restarted.config.sense_ports[0].assigned_equipment
+    row = next(row for row in restarted.history_streams() if row["stream"] == f"temperature.{key}")
+    assert row["label"] == "Replacement · Port 1"
+    assert not row["archived"]
+
+
+def test_replacing_same_kind_clears_level_and_keeps_other_worker(tmp_path, monkeypatch):
+    service = make_service(tmp_path)
+    service.set_sense_port(1, {"device": "binary", "name": "Old float"})
+    service.set_sense_port(2, {"device": "ds18b20"})
+    other = service._sensor_workers["sense_port_2_temperature"]
+    key = "sense_port_1_water"
+    reader = service._binary_readers[key]
+    closed = []
+    monkeypatch.setattr(reader, "close", lambda: closed.append(True))
+    monkeypatch.setattr(service.temperature_reader, "owned_runtime_one_wire_pins", lambda: pytest.fail("unrelated overlay access"))
+    service.state.water_levels[key] = LevelState.SUBMERGED
+    service.state.alarms[f"water:{key}"] = AlarmState(f"water:{key}", "Old float alarm", AlarmPriority.HIGH)
+    service.set_sense_port(1, {"device": "hydros_triple"})
+    assert closed == [True]
+    assert key not in service._binary_readers and key in service._hydros_readers
+    assert key not in service.state.water_levels and key not in service._level_since
+    assert not service.state.alarms[f"water:{key}"].active
+    assert service._sensor_workers[key].snapshot().data_status == "initializing"
+    assert service._sensor_workers["sense_port_2_temperature"] is other
+    assert not service.config.sense_ports[0].name
+
+
+def test_failed_empty_save_restores_running_worker(tmp_path, monkeypatch):
+    service = make_service(tmp_path)
+    service.set_sense_port(1, {"device": "analog", "name": "Voltage"})
+    service._start_sensor_workers()
+    def fail_save(*_args):
+        raise OSError("storage full")
+    monkeypatch.setattr("loggerhead.service.save_config", fail_save)
+    try:
+        with pytest.raises(OSError, match="storage full"):
+            service.set_sense_port(1, {"device": "empty"})
+        assert load_config(service.config_path).sense_ports[0].name == "Voltage"
+        assert service._sensor_workers["sense_port_1_analog"].snapshot().thread_alive
+    finally:
+        service._stop_sensor_workers()
 
 
 def test_worker_stop_alarm_remains_until_successful_rebuild(tmp_path, monkeypatch) -> None:
@@ -535,7 +598,8 @@ def test_sensor_runtime_blocks_config_change_when_kernel_release_fails(tmp_path,
         service._rebuild_sensor_runtime(previous_config=previous)
 
 
-def test_sensor_runtime_blocks_config_change_when_gpio_handoff_is_unsafe(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("safe_input", [False, None])
+def test_sensor_runtime_blocks_config_change_when_gpio_handoff_is_unsafe(tmp_path, monkeypatch: pytest.MonkeyPatch, safe_input) -> None:
     service = make_service(tmp_path)
     previous = copy.deepcopy(service.config)
     previous.sense_ports[0].device = SensePortDevice.DS18B20
@@ -544,7 +608,7 @@ def test_sensor_runtime_blocks_config_change_when_gpio_handoff_is_unsafe(tmp_pat
     monkeypatch.setattr(
         service.temperature_reader,
         "release_kernel_one_wire",
-        lambda gpio: OneWireOverlayResult("release", gpio, owned=True, safe_input=False),
+        lambda gpio: OneWireOverlayResult("release", gpio, owned=True, safe_input=safe_input),
     )
 
     with pytest.raises(HardwareFault, match="handoff could not be verified"):
@@ -741,6 +805,7 @@ def test_sensor_worker_start_stop_releases_threads(tmp_path, monkeypatch: pytest
 
 def test_invalid_config_update_does_not_replace_active_config_or_file(tmp_path) -> None:
     service = make_service(tmp_path)
+    service.set_sense_port(1, {"device": "analog"})
     before_file = service.config_path.read_text(encoding="utf-8")
     before_frequency = service.config.sense_ports[0].check_frequency
     payload = asdict(service.config)
@@ -755,6 +820,7 @@ def test_invalid_config_update_does_not_replace_active_config_or_file(tmp_path) 
 
 def test_invalid_sense_port_edit_does_not_mutate_active_config(tmp_path) -> None:
     service = make_service(tmp_path)
+    service.set_sense_port(1, {"device": "analog"})
     before_frequency = service.config.sense_ports[0].check_frequency
 
     with pytest.raises(DiagnosticHalt):

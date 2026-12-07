@@ -19,6 +19,7 @@ from .config import (
     AppConfig,
     EquipmentProfile,
     SensePortDevice,
+    SensePortProfile,
     StepperProfile,
     _migrate_raw_config,
     apply_config_migrations,
@@ -28,6 +29,7 @@ from .config import (
     materialized_temperature_sensors,
     materialized_water_level_sensors,
     save_config,
+    sensor_runtime_profiles,
     validate_config,
 )
 from .controllers import AlertEvaluator, ATOController, ThermalController
@@ -137,6 +139,7 @@ class LoggerheadService:
         self._gpio_lock = threading.RLock()
         self._hydros: dict[str, HydrosTripleClassifier] = {}
         self._hydros_readers: dict[str, HydrosPulseReader] = {}
+        self._binary_readers: dict[str, BinaryLevelSensor] = {}
         self._kernel_one_wire_pins: set[int] = set()
         self._rebuild_sensor_runtime()
         self._last_polled_log = 0.0
@@ -235,6 +238,7 @@ class LoggerheadService:
             snapshot = {
                 "config": asdict(self.config),
                 "sense_ports": [asdict(item) for item in self.config.sense_ports],
+                "sense_port_defaults": asdict(SensePortProfile(1)),
                 "sensor_catalog": self._sensor_catalog(),
                 "steppers": [asdict(item) for item in self.config.steppers],
                 "equipment": {key: asdict(value) for key, value in self.state.equipment.items()},
@@ -278,7 +282,29 @@ class LoggerheadService:
         return self.store.history(streams, start_ts=start_ts, end_ts=end_ts, max_points=self.config.plot_max_points)
 
     def history_streams(self) -> list[dict[str, Any]]:
-        return self.store.stream_catalog()
+        catalog = self.store.stream_catalog()
+        config = self.config
+        names = {}
+        for kind, sensors in (("temperature", materialized_temperature_sensors(config)),
+                              ("water", materialized_water_level_sensors(config)), ("ph", config.ph_sensors),
+                              ("analog", materialized_analog_sensors(config))):
+            for sensor in sensors:
+                port = getattr(sensor, "sense_port", None)
+                label = sensor.name or sensor.id
+                if port and label != f"Sense Port {port}":
+                    label += f" · Port {port}"
+                names[f"{kind}.{sensor.id}"] = label
+                names[f"snapshot.{sensor.id}"] = label
+        names.update({f"equipment.{p.id}": p.name or p.id for p in config.equipment})
+        groups = {"temperature": "Temperature", "water": "Water level", "ph": "pH", "analog": "Analog",
+                  "equipment": "Equipment", "snapshot": "Periodic snapshots", "health": "Controller health"}
+        for item in catalog:
+            stream = item["stream"]
+            kind, _, key = stream.partition(".")
+            item["group"] = groups.get(kind, "Other history")
+            item["label"] = names.get(stream, (key or stream).replace("_", " "))
+            item["archived"] = kind in {"temperature", "water", "ph", "analog", "equipment"} and stream not in names
+        return catalog
 
     def update_config(self, payload: dict[str, Any]) -> AppConfig:
         with self._config_write_lock:
@@ -293,9 +319,15 @@ class LoggerheadService:
         apply_config_migrations(candidate)
         validate_config(candidate)
         previous = self.config
-        ato_changed = any(getattr(previous, key) != getattr(candidate, key) for key in (
-            "ato", "steppers", "equipment", "sense_ports", "water_level_sensors",
-        ))
+        old_profiles = sensor_runtime_profiles(previous)
+        new_profiles = sensor_runtime_profiles(candidate)
+        changed_ids = {key for key in old_profiles.keys() | new_profiles.keys()
+                       if old_profiles.get(key) != new_profiles.get(key)}
+        old_inputs, new_inputs = self._ato_input_ids(previous), self._ato_input_ids(candidate)
+        changed_ids.update(old_inputs ^ new_inputs)
+        ato_changed = bool(changed_ids & (old_inputs | new_inputs)) or any(
+            getattr(previous, key) != getattr(candidate, key) for key in ("ato", "steppers", "equipment")
+        )
         with self._prime_lock:
             removed = {item.id for item in previous.dosing} - {item.id for item in candidate.dosing}
             if any(self.state.dosing_faults.get(key) for key in removed):
@@ -313,9 +345,8 @@ class LoggerheadService:
             moving = self.dosing.active or any(thread.is_alive() for thread in self._prime_threads.values())
             if moving and (previous.steppers != candidate.steppers or previous.dosing != candidate.dosing):
                 raise RuntimeError("Stop the active pump before changing pump settings or dosing schedules.")
-        sensor_changed = any(getattr(previous, field) != getattr(candidate, field) for field in (
-            "sense_ports", "temperature_sensors", "water_level_sensors", "analog_sensors", "ph_sensors",
-        )) or self._ato_input_ids(previous) != self._ato_input_ids(candidate)
+        restart_workers = self._sensor_workers_started
+        runtime_touched = False
         try:
             if ato_changed:
                 self.ato.quiesce("Configuration changed during refill; reset required.")
@@ -323,15 +354,30 @@ class LoggerheadService:
                     if profile.actuator_device_type != "stepper":
                         equipment = next(p for p in candidate.equipment if p.id == profile.assigned_actuator)
                         self._write_equipment_output(equipment.id, False, source="ato_configuration", _profile=equipment)
-            if sensor_changed:
+            if changed_ids:
+                # An overlay stack change can invalidate other temperature buses too.
+                stack_changed = self._desired_kernel_one_wire_pins(previous) != self._desired_kernel_one_wire_pins(candidate)
+                disabled = []
+                for config in (previous, candidate):
+                    for sensor in materialized_temperature_sensors(config):
+                        if sensor.assigned_equipment and (sensor.id in changed_ids or (stack_changed and sensor.sense_port is not None)):
+                            equipment = next(p for p in config.equipment if p.id == sensor.assigned_equipment)
+                            if equipment not in disabled:
+                                self._write_equipment_output(equipment.id, False, source="sensor_configuration", _profile=equipment)
+                                disabled.append(equipment)
+                if disabled:
+                    # Once the port is empty, startup treats its former heater as
+                    # ordinary equipment. Persist OFF before committing that change.
+                    self._save_state()
+                runtime_touched = True
                 self.config = candidate
-                self._rebuild_sensor_runtime(previous_config=previous)
+                self._rebuild_sensor_runtime(previous_config=previous, changed_ids=changed_ids)
             save_config(self.config_path, candidate)
-            self.config = load_config(self.config_path)
+            self.config = candidate
         except Exception:
             self.config = previous
-            if sensor_changed:
-                self._restore_previous_sensor_runtime_after_failed_update()
+            if runtime_touched:
+                self._restore_previous_sensor_runtime_after_failed_update(restart_workers)
             raise
         finally:
             self.ato.config_changed()
@@ -346,6 +392,11 @@ class LoggerheadService:
     def _set_sense_port(self, number: int, payload: dict[str, Any]) -> None:
         candidate = copy.deepcopy(self.config)
         port = next(item for item in candidate.sense_ports if item.number == number)
+        if "device" in payload and SensePortDevice(payload["device"]) != port.device:
+            port = SensePortProfile(number, device=SensePortDevice(payload["device"]))
+            if port.device == SensePortDevice.BINARY:
+                port.desired_state = LevelState.SUBMERGED
+            candidate.sense_ports = [port if item.number == number else item for item in candidate.sense_ports]
         field_names = {field.name for field in fields(port)}
         for key, value in payload.items():
             if key == "number" or key not in field_names:
@@ -703,36 +754,45 @@ class LoggerheadService:
             self.state.stepper_active = None
             self.state.manual_priming = {item.id: False for item in self.config.steppers}
 
-    def _restore_previous_sensor_runtime_after_failed_update(self) -> None:
+    def _restore_previous_sensor_runtime_after_failed_update(self, restart_workers: bool) -> None:
         try:
             self._rebuild_sensor_runtime()
+            self._invalidate_configured_sensor_readings_on_startup()
+            if restart_workers and not self._sensor_workers_started:
+                self._start_sensor_workers()
         except Exception as exc:
             message = f"Could not restore previous sensor runtime after failed config update: {exc}"
             LOGGER.critical(message)
             self._activate_alarm("sensor:runtime-restore", message, priority="critical")
 
-    def _rebuild_sensor_runtime(self, *, previous_config: AppConfig | None = None) -> None:
+    def _rebuild_sensor_runtime(self, *, previous_config: AppConfig | None = None, changed_ids: set[str] | None = None) -> None:
         restart_workers = self._sensor_workers_started
         previous_config = previous_config or self.config
         previous_kernel_pins = set(self._kernel_one_wire_pins)
-        try:
-            previous_kernel_pins.update(self.temperature_reader.owned_runtime_one_wire_pins())
-        except Exception as exc:
-            LOGGER.warning("Could not query Loggerhead-owned runtime 1-Wire overlays: %s", exc)
         desired_kernel_pins = self._desired_kernel_one_wire_pins(self.config)
+        reconcile_kernel = changed_ids is None or previous_kernel_pins != desired_kernel_pins
+        if reconcile_kernel:
+            try:
+                previous_kernel_pins.update(self.temperature_reader.owned_runtime_one_wire_pins())
+            except Exception as exc:
+                LOGGER.warning("Could not query Loggerhead-owned runtime 1-Wire overlays: %s", exc)
+        if changed_ids is not None and reconcile_kernel:
+            changed_ids = changed_ids.copy()
+            for config in (previous_config, self.config):
+                changed_ids.update(self._sensor_ids_for_bcm_pins(previous_kernel_pins | desired_kernel_pins, config=config))
         affected_transition_pins = previous_kernel_pins ^ desired_kernel_pins
         self._mark_sensor_transition_pins(
-            affected_transition_pins | previous_kernel_pins,
+            (affected_transition_pins | previous_kernel_pins) if reconcile_kernel else set(),
             "SensePort backend transition in progress.",
             configs=(previous_config, self.config),
         )
-        stuck_workers = self._stop_sensor_workers()
+        stuck_workers = self._stop_sensor_workers() if changed_ids is None else self._stop_sensor_workers(changed_ids)
         if stuck_workers:
             message = f"Cannot replace sensor configuration; workers did not stop: {', '.join(stuck_workers)}."
             LOGGER.critical(message)
             self._activate_alarm("sensor:worker-stop", message, priority="high")
             raise HardwareFault(message)
-        self._close_sensor_readers()
+        self._close_sensor_readers(changed_ids)
         release_errors: list[str] = []
         for bcm_pin in sorted(previous_kernel_pins - desired_kernel_pins):
             self._mark_sensor_transition_pins(
@@ -753,8 +813,8 @@ class LoggerheadService:
                         "Runtime overlay stack was disturbed during another SensePort transition; waiting for revalidation.",
                         configs=(previous_config, self.config),
                     )
-                if result.safe_input is False:
-                    message = f"Kernel 1-Wire overlay released on BCM {bcm_pin}, but GPIO input handoff could not be verified."
+                if result.safe_input is not True:
+                    message = f"Kernel 1-Wire GPIO input handoff could not be verified on BCM {bcm_pin}. Check boot overlays and GPIO ownership."
                     LOGGER.critical(message)
                     self._activate_alarm(f"sensor:gpio:{bcm_pin}:handoff", message, priority="high")
                     release_errors.append(message)
@@ -765,9 +825,15 @@ class LoggerheadService:
                 release_errors.append(message)
         if release_errors:
             raise HardwareFault("; ".join(release_errors))
-        self._hydros = {}
-        self._hydros_readers = {}
+        self._hydros = {key: value for key, value in self._hydros.items() if changed_ids is not None and key not in changed_ids}
         for sensor in materialized_water_level_sensors(self.config):
+            if changed_ids is not None and sensor.id not in changed_ids:
+                continue
+            if sensor.driver == WaterLevelDriver.BINARY:
+                port = SENSE_PORTS[sensor.sense_port]
+                self._binary_readers[sensor.id] = BinaryLevelSensor(
+                    port.digital_bcm, invert=sensor.invert_binary, simulation=self.simulation
+                )
             if sensor.driver != WaterLevelDriver.HYDROS_TRIPLE:
                 continue
             classifier = HydrosTripleClassifier(
@@ -784,25 +850,45 @@ class LoggerheadService:
                 )
             except Exception as exc:
                 LOGGER.warning("HYDROS reader unavailable for %s on BCM %s: %s", sensor.id, port.digital_bcm, exc)
-        for bcm_pin in sorted(desired_kernel_pins):
+        for bcm_pin in sorted(desired_kernel_pins if reconcile_kernel else ()):
             try:
                 self.temperature_reader.configure_kernel_one_wire(bcm_pin)
             except Exception as exc:
                 message = f"Kernel 1-Wire backend is not ready on BCM {bcm_pin}: {exc}"
                 LOGGER.warning(message)
                 self._mark_sensor_transition_pins({bcm_pin}, message, configs=(self.config,))
-        self.temperature_reader.complete_kernel_one_wire_configuration()
+        if reconcile_kernel:
+            self.temperature_reader.complete_kernel_one_wire_configuration()
         configured_ids = {sensor["id"] for sensor in self._configured_sensor_catalog()}
         self._sensor_next_due = {key: value for key, value in self._sensor_next_due.items() if key in configured_ids}
         self._sensor_last_applied_attempt = {
             key: value for key, value in self._sensor_last_applied_attempt.items() if key in configured_ids
         }
         with self._state_lock:
+            for key in changed_ids or ():
+                self.state.readings.pop(key, None)
+                self.state.water_levels.pop(key, None)
+                self.state.sensor_health.pop(key, None)
+                self._level_since.pop(key, None)
+                self._sensor_last_applied_attempt.pop(key, None)
+                self._sensor_next_due.pop(key, None)
+            if changed_ids:
+                old = sensor_runtime_profiles(previous_config)
+                new = sensor_runtime_profiles(self.config)
+                for key in changed_ids:
+                    if key in old and (key not in new or
+                                       getattr(old[key], "driver", None) != getattr(new[key], "driver", None)):
+                        for prefix in ("sensor", "water", "temperature", "analog", "ph"):
+                            alarm_id = f"{prefix}:{key}"
+                            if alarm_id in self.state.alarms:
+                                self.state.alarms[alarm_id].active = False
+                            self.notifications.last_sent.pop(alarm_id, None)
+                            self._restart_suppressed_alarm_ids.discard(alarm_id)
             self.state.sensor_health = {
                 key: value for key, value in self.state.sensor_health.items() if key in configured_ids
             }
         self._kernel_one_wire_pins = desired_kernel_pins
-        self._install_sensor_workers(self._build_sensor_worker_specs())
+        self._install_sensor_workers(self._build_sensor_worker_specs(), changed_ids)
         if restart_workers:
             self._start_sensor_workers()
         self._reconcile_sensor_alarms()
@@ -877,17 +963,20 @@ class LoggerheadService:
                     reading.ok = False
                 health.last_attempt_ts = now
 
-    def _close_sensor_readers(self) -> None:
-        failed = {}
-        for sensor_id, reader in self._hydros_readers.items():
-            try:
-                reader.close()
-            except Exception as exc:
-                LOGGER.warning("HYDROS callback cleanup failed: %s", exc)
-                failed[sensor_id] = reader
-        self._hydros_readers = failed
+    def _close_sensor_readers(self, sensor_ids: set[str] | None = None) -> None:
+        failed = []
+        for readers in (self._binary_readers, self._hydros_readers):
+            for sensor_id, reader in list(readers.items()):
+                if sensor_ids is not None and sensor_id not in sensor_ids:
+                    continue
+                try:
+                    reader.close()
+                    del readers[sensor_id]
+                except Exception as exc:
+                    LOGGER.warning("Sensor resource cleanup failed for %s: %s", sensor_id, exc)
+                    failed.append(sensor_id)
         if failed:
-            raise HardwareFault(f"HYDROS resources did not close; GPIO handoff blocked: {', '.join(failed)}.")
+            raise HardwareFault(f"Sensor resources did not close; GPIO handoff blocked: {', '.join(failed)}.")
 
     def _build_sensor_worker_specs(self) -> list[SensorWorkerSpec]:
         specs: list[SensorWorkerSpec] = []
@@ -968,7 +1057,7 @@ class LoggerheadService:
                 def read_binary(_stop: threading.Event, sensor=sensor) -> SensorReadResult:
                     port = SENSE_PORTS[sensor.sense_port]
                     with self._gpio_lock:
-                        level = BinaryLevelSensor(port.digital_bcm, invert=sensor.invert_binary, simulation=self.simulation).read_state()
+                        level = self._binary_readers[sensor.id].read_state()
                     return SensorReadResult(
                         sensor.id,
                         "water",
@@ -1033,9 +1122,13 @@ class LoggerheadService:
         return {sensor_id for profile in config.ato if profile.enabled
                 for sensor_id in (profile.primary_level_sensor, profile.backup_failsafe_sensor)}
 
-    def _install_sensor_workers(self, specs: list[SensorWorkerSpec]) -> None:
+    def _install_sensor_workers(self, specs: list[SensorWorkerSpec], changed_ids: set[str] | None = None) -> None:
         with self._sensor_worker_lock:
-            self._sensor_workers = {spec.sensor_id: SensorWorker(spec) for spec in specs}
+            self._sensor_workers = {
+                spec.sensor_id: self._sensor_workers[spec.sensor_id]
+                if changed_ids is not None and spec.sensor_id not in changed_ids and spec.sensor_id in self._sensor_workers
+                else SensorWorker(spec) for spec in specs
+            }
 
     def _start_sensor_workers(self) -> None:
         with self._sensor_worker_lock:
@@ -1043,9 +1136,9 @@ class LoggerheadService:
             for worker in self._sensor_workers.values():
                 worker.start()
 
-    def _stop_sensor_workers(self) -> list[str]:
+    def _stop_sensor_workers(self, sensor_ids: set[str] | None = None) -> list[str]:
         with self._sensor_worker_lock:
-            workers = list(self._sensor_workers.values())
+            workers = [worker for key, worker in self._sensor_workers.items() if sensor_ids is None or key in sensor_ids]
             self._sensor_workers_started = False
         stuck: list[str] = []
         for worker in workers:
@@ -1251,41 +1344,32 @@ class LoggerheadService:
 
     @measured("control.iteration")
     def _control_loop_iteration(self, now: float) -> None:
-        self._supervise_sensor_workers()
-        snapshots = self._sensor_worker_snapshots()
         equipment_commands: list[tuple[str, bool, str]] = []
         value_logs: list[tuple[str, float | str, str, float]] = []
         events: list[tuple[str, str, dict[str, Any] | None]] = []
         alarms: list[Any] = []
         health_values = self.health.snapshot()
+        # A config handoff must not overtake a snapshot and then receive an
+        # alarm or ON command from the retired sensor. Workers sample independently.
+        with self._config_write_lock:
+            self._supervise_sensor_workers()
+            snapshots = self._sensor_worker_snapshots()
+            with self._state_lock:
+                self._apply_sensor_worker_snapshots_locked(
+                    snapshots, now, equipment_commands=equipment_commands, value_logs=value_logs,
+                    events=events, alarms=alarms,
+                )
+            self._apply_control_commands(equipment_commands)
+            for alarm in alarms:
+                self._register_alarm(alarm)
         with self._state_lock:
-            self._apply_sensor_worker_snapshots_locked(
-                snapshots,
-                now,
-                equipment_commands=equipment_commands,
-                value_logs=value_logs,
-                events=events,
-                alarms=alarms,
-            )
             for key, value in health_values.items():
                 self.state.readings[f"health_{key}"] = SensorReading(f"health_{key}", round(value, 3), "", ts=now)
                 value_logs.append((f"health.{key}", value, "", now))
         self.ato.tick(now)
-        for equipment_id, on, source in equipment_commands:
-            try:
-                self.set_equipment(equipment_id, on, source=source)
-            except Exception as exc:
-                LOGGER.exception("Equipment command failed for %s from %s: %s", equipment_id, source, exc)
-                self._activate_alarm(
-                    f"equipment:{equipment_id}:{source}",
-                    f"{source} could not command {equipment_id}: {exc}",
-                    priority="high",
-                )
         self.store.log_samples(value_logs)
         for category, message, metadata in events:
             self.store.log_event(category, message, metadata)
-        for alarm in alarms:
-            self._register_alarm(alarm)
         self._sound_buzzer_if_needed(now)
         self._publish_telemetry()
         if now - self._last_polled_log >= self.config.database_poll_seconds:
@@ -1294,6 +1378,15 @@ class LoggerheadService:
         if self.store.prune_if_critical():
             self._activate_alarm("storage:disk", "Primary filesystem free space is below warning threshold.", priority="high")
         self._save_state()
+
+    def _apply_control_commands(self, commands: list[tuple[str, bool, str]]) -> None:
+        for equipment_id, on, source in commands:
+            try:
+                self.set_equipment(equipment_id, on, source=source)
+            except Exception as exc:
+                LOGGER.exception("Equipment command failed for %s from %s", equipment_id, source)
+                self._activate_alarm(f"equipment:{equipment_id}:{source}",
+                                     f"{source} could not command {equipment_id}: {exc}", priority="high")
 
     def _apply_sensor_worker_snapshots_locked(
         self,
@@ -1372,7 +1465,6 @@ class LoggerheadService:
             if snapshot.data_status != "online":
                 previous = self.state.water_levels.get(sensor.id)
                 self.state.water_levels[sensor.id] = LevelState.UNKNOWN
-                sensor.current_state = LevelState.UNKNOWN
                 if previous != LevelState.UNKNOWN and new_attempt:
                     self._level_since[sensor.id] = now
                     events.append(("water_level", f"{sensor.name} read error; state set to unknown.", {"id": sensor.id}))
@@ -1382,12 +1474,11 @@ class LoggerheadService:
             level = LevelState(snapshot.value)
             previous = self.state.water_levels.get(sensor.id)
             self.state.water_levels[sensor.id] = level
-            sensor.current_state = level
             if previous != level:
                 self._level_since[sensor.id] = now
                 events.append(("water_level", f"{sensor.name} changed to {level.value}.", {"id": sensor.id}))
             observed_since = self._level_since.setdefault(sensor.id, now)
-            alarm = AlertEvaluator.water_alarm(sensor, observed_since, now)
+            alarm = AlertEvaluator.water_alarm(replace(sensor, current_state=level), observed_since, now)
             if alarm:
                 alarms.append(alarm)
             elif level == sensor.desired_state:
@@ -1587,8 +1678,7 @@ class LoggerheadService:
                 continue
             try:
                 if sensor.driver == WaterLevelDriver.BINARY:
-                    port = SENSE_PORTS[sensor.sense_port]
-                    level = BinaryLevelSensor(port.digital_bcm, invert=sensor.invert_binary, simulation=self.simulation).read_state()
+                    level = self._binary_readers[sensor.id].read_state()
                 else:
                     reader = self._hydros_readers.get(sensor.id)
                     if reader is None:
@@ -1739,7 +1829,8 @@ class LoggerheadService:
 
     def _log_poll_snapshot(self, now: float) -> None:
         with self._state_lock:
-            values = [(f"snapshot.{key}", reading.value, reading.unit, now) for key, reading in self.state.readings.items()]
+            values = [(f"snapshot.{key}", reading.value, reading.unit, now)
+                      for key, reading in self.state.readings.items() if reading.ok]
             values.extend((f"equipment.{key}", int(state.on), "", now) for key, state in self.state.equipment.items())
         self.store.log_samples(values)
 
@@ -1839,7 +1930,7 @@ class LoggerheadService:
             "sensor_workers": {key: asdict(value) for key, value in self._sensor_worker_snapshots().items()},
             "hydros_pwm": {
                 key: reader.diagnostics()
-                for key, reader in self._hydros_readers.items()
+                for key, reader in self._hydros_readers.copy().items()
             },
             "buzzer_alarm_enabled": self.config.buzzer.alarm_enabled,
             "mqtt_enabled": self.config.mqtt.enabled,

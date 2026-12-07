@@ -4,7 +4,7 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
@@ -403,7 +403,9 @@ def save_config(path: Path, config: AppConfig) -> None:
 def apply_config_migrations(config: AppConfig) -> None:
     if not config.sense_ports:
         config.sense_ports = [SensePortProfile(index) for index in range(1, 11)]
-    for port in config.sense_ports:
+    for index, port in enumerate(config.sense_ports):
+        if port.device == SensePortDevice.EMPTY:
+            config.sense_ports[index] = SensePortProfile(port.number)
         if port.device == SensePortDevice.DS18B20:
             port.sensor_id = ""
     for sensor in config.temperature_sensors:
@@ -428,6 +430,9 @@ def validate_config(config: AppConfig) -> None:
     materialized_water = materialized_water_level_sensors(config)
     materialized_temperature = materialized_temperature_sensors(config)
     materialized_analog = materialized_analog_sensors(config)
+    sensor_ids = [p.id for p in (*materialized_temperature, *materialized_analog, *materialized_water, *config.ph_sensors)]
+    if len(set(sensor_ids)) != len(sensor_ids):
+        raise DiagnosticHalt("Sensor IDs must be unique across all configured sensors.")
     water_ids = {item.id for item in materialized_water}
     stepper_ids = {item.id for item in config.steppers}
     stepper_assignments = [item.assignment for item in config.steppers]
@@ -765,3 +770,14 @@ def materialized_analog_sensors(config: AppConfig) -> list[AnalogSensorProfile]:
             )
         )
     return sensors
+
+
+def sensor_runtime_profiles(config: AppConfig) -> dict[str, Any]:
+    """Compare operational settings by stable sensor ID, independent of display labels."""
+    profiles = {}
+    for sensor in (*materialized_temperature_sensors(config), *materialized_water_level_sensors(config),
+                   *materialized_analog_sensors(config), *config.ph_sensors):
+        if isinstance(sensor, WaterLevelSensorProfile):
+            sensor = replace(sensor, current_state=LevelState.UNKNOWN)
+        profiles[sensor.id] = replace(sensor, name="")
+    return profiles

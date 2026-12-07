@@ -51,6 +51,7 @@ try {
   });
   await page.goto(base);await page.waitForSelector("#heartbeatDot.ok");
   await page.getByRole("button",{name:"Config",exact:true}).click();
+  await page.getByRole("button",{name:"Automatic Top Off",exact:true}).click();
   await page.locator("#addATO").click();
   let row=page.locator("[data-ato]").first();
   assert.equal(await row.getByLabel("ATO enabled",{exact:true}).isChecked(),false);
