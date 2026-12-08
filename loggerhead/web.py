@@ -283,6 +283,44 @@ INDEX_HTML = r"""<!doctype html>
     #atoOverview .value { font-size: 20px; }
     .value.warn { color: var(--warn); }
     @media (max-width: 640px) { header { align-items: flex-start; flex-direction: column; gap: 12px; } .clock { font-size: 24px; } main { padding: 12px; } .grid { grid-template-columns: minmax(0, 1fr); } main > section { min-width: 0; } }
+    :root { --bg:#0b1826; --panel:#142537; --panel2:#1c3044; --line:#30475b; --muted:#abc0d0; }
+    body { min-height:100vh; background:radial-gradient(ellipse at top right,#163747 0,transparent 55%),var(--bg); }
+    header { background:#102131; padding:12px clamp(12px,4vw,64px); }
+    header h1 { letter-spacing:-.04em; display:flex; align-items:center; gap:10px; }
+    header h1::before { content:""; width:22px; height:22px; border-radius:65% 35% 65% 35%;
+      background:linear-gradient(140deg,#59dcca,#288ec3); transform:rotate(-15deg); }
+    header .tabs,.settings-nav { gap:4px; background:#0c1a28; padding:4px; border-radius:16px; width:fit-content; }
+    [data-tab],[data-settings] { border:0; border-radius:12px; background:transparent; color:#b9ccd9; }
+    button.active { background:#244e60; color:#a3f0ef; }
+    main { width:min(100%,1440px); margin:auto; padding:clamp(12px,3vw,40px); }
+    h2 { letter-spacing:-.035em; font-size:clamp(23px,3vw,32px); }
+    .card,.port-list details { border-radius:17px; background:linear-gradient(145deg,#1c3245,#142537); }
+    .card { padding:18px; box-shadow:0 6px 18px #04101930; }
+    .label { font-weight:600; color:#b8cedd; }
+    .card .value:not(.hot):not(.cold):not(.warn):not(.off) { color:#d9f7f4; }
+    #plots { border:1px solid var(--line); border-radius:20px; padding:clamp(12px,2vw,26px); background:#142537; }
+    #plots h2 { margin:0 0 16px; }
+    #plotSources { border:1px solid var(--line); border-radius:12px; background:#102030; padding:7px 12px; }
+    #plotSources summary { color:#bfe5ec; }
+    #plot { margin-top:12px; }
+    #dash > .toolbar { padding:clamp(14px,2vw,24px); border:1px solid #355668; border-radius:20px;
+      background:linear-gradient(110deg,#163c49,#172b40 70%); box-shadow:0 10px 32px #04101928; }
+    #dash .clock { color:#e6f9ff; font-size:clamp(20px,2.4vw,32px); letter-spacing:-.045em; }
+    .heartbeat { padding:6px 11px; background:#102733; border-radius:20px; }
+    #dash .toolbar label { margin-left:auto; }
+    #readings .card { border-top:3px solid #4fbfc3; }
+    #readings .value { font-size:clamp(26px,3vw,38px); font-variant-numeric:tabular-nums; }
+    #equipment .card,#pumps .card { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:74px; }
+    #equipment .label,#pumps .label { margin:0; }
+    #equipment button,#pumps button { border-radius:20px; min-width:58px; }
+    @media(min-width:720px) { #plots { display:grid; grid-template-columns:minmax(200px,1fr) auto; gap:8px 24px; }
+      #plots[hidden] { display:none; } #plots h2,#plots #plot,#plots p { grid-column:1/-1; }
+      #plots .toolbar { align-self:start; margin:12px 0; } }
+    #plot[data-state="error"] { visibility:hidden; height:0!important; }
+    #plotMessage { font-size:.88rem; }
+    #plotMessage.ok { color:#acc7d6; }
+    #plots:has([data-state="partial"]) #plotMessage { color:var(--warn); }
+    @media(max-width:640px) { header .tabs { width:100%; } [data-tab] { flex:1; padding:8px 3px; } }
   </style>
 </head>
 <body>
@@ -334,7 +372,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="loadPlot">Refresh</button>
         <span id="plotMessage" class="message" role="status" aria-live="polite"></span>
       </div>
-      <p class="status-line">Select readings to compare them over time. Drag the handles below the chart to zoom. Times are local to this browser.</p>
+      <p class="status-line">Drag across the chart to zoom. Double-tap or double-click to reset.</p>
       <div id="plot" aria-label="Telemetry history chart"></div>
     </section>
     <section id="diagnostics" hidden>

@@ -102,17 +102,15 @@ try {
   await page.waitForTimeout(500);
   assert.ok((await chart()).width <= 366);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-  const boxes = await page.evaluate(() => {
-    const chart = document.getElementById("plot");
-    const legend = chart.querySelector(".legend").getBoundingClientRect();
-    const slider = chart.querySelector(".rangeslider-container").getBoundingClientRect();
-    return {legendBottom: legend.bottom, sliderTop: slider.top};
-  });
-  assert.ok(boxes.legendBottom < boxes.sliderTop, "Legend must not overlap the range slider");
+  await page.selectOption("#lookback","604800");
+  await page.waitForSelector('#plot[data-state="ready"]');
+  assert.equal(await page.locator("#plot .rangeslider-container").count(), 0);
+  assert.ok(calls.some(url => url.includes("lookback=604800")));
   if (screenshots) await page.screenshot({path: path.join(screenshots, "plots-mobile.png"), fullPage: true});
   await page.route("**/api/history?**", route => route.fulfill({status: 503, json: {ok: false, message: "database busy"}}));
   await page.getByRole("button", {name: "Refresh", exact: true}).click();
-  await page.waitForSelector('#plot[data-state="error"]');
+  await page.waitForSelector('#plot[data-state="error"]', {state:"attached"});
+  assert.equal(await page.locator("#plot").isVisible(),false);
   assert.match(await page.locator("#plotMessage").textContent(), /database busy/);
   await page.unroute("**/api/history?**");
   await page.route("**/api/history?**", route => route.fulfill({json: {"temperature.water": []}}));

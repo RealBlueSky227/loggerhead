@@ -72,9 +72,15 @@ test("numeric units use separate axes; state and equipment traces use steps", ()
   assert.equal(traces[3].line.shape, "hv");
   assert.deepEqual(traces[4].y, ["OFF", "ON"]);
   assert.equal(traces[4].line.shape, "hv");
-  assert.equal(layout.xaxis.rangeslider.visible, true);
+  assert.equal(layout.xaxis.rangeslider.visible, false);
   assert.equal(layout.uirevision, buildFigure({}, [], "86400").layout.uirevision);
   assert.notEqual(layout.uirevision, buildFigure({}, [], "3600").layout.uirevision);
+});
+
+test("damaged equipment intervals render as gaps", () => {
+  const figure = buildFigure({"equipment.ac1": [point(1), {ts:101,value:null,unavailable:true},point(0,102)]}, catalog,"604800");
+  assert.deepEqual(figure.traces[0].y, ["ON",null,"OFF"]);
+  assert.equal(figure.traces[0].connectgaps,false);
 });
 
 test("single/equal values, missing data, and unknown states remain renderable", () => {

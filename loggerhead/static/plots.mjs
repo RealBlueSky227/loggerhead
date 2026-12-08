@@ -71,8 +71,8 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
   const hoverTime = hoverTimeFormatter(timeZone);
   let start = Infinity, end = -Infinity;
   for (const [stream, raw] of Object.entries(series)) {
-    const points = raw.filter(point => Number.isFinite(point.ts) && point.value !== null &&
-      (typeof point.value === "string" || Number.isFinite(point.value)));
+    const points = raw.filter(point => Number.isFinite(point.ts) &&
+      (point.unavailable || typeof point.value === "string" || Number.isFinite(point.value)));
     if (!points.length) continue;
     for (const point of points) { start = Math.min(start, point.ts*1000); end = Math.max(end, point.ts*1000); }
     const equipment = stream.startsWith("equipment.");
@@ -83,9 +83,9 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
     const key = equipment ? "Equipment" : categorical ? stream : unit;
     if (!groups.has(key)) groups.set(key, {key, categorical, labels: equipment ? ["OFF", "ON"] : []});
     const group = groups.get(key);
-    const labels = points.map(point => equipment ? (Number(point.value) === 1 ? "ON" : "OFF") : String(point.value));
+    const labels = points.map(point => point.unavailable ? null : equipment ? (Number(point.value) === 1 ? "ON" : "OFF") : String(point.value));
     if (categorical && !equipment) {
-      group.labels = [...new Set([...group.labels, ...labels])].sort((a, b) => {
+      group.labels = [...new Set([...group.labels, ...labels.filter(label => label !== null)])].sort((a, b) => {
         const rank = value => LEVEL_ORDER.includes(value) ? LEVEL_ORDER.indexOf(value) : LEVEL_ORDER.length;
         return rank(a) - rank(b) || a.localeCompare(b);
       });
@@ -107,15 +107,15 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
   const height = Math.max(520, groups.size * 155 + 150);
   const layout = {
     autosize: true, height, margin: {l: 75, r: 20, t: 25, b: 75},
-    paper_bgcolor: "#10171c", plot_bgcolor: "#10171c",
+    paper_bgcolor: "#142537", plot_bgcolor: "#142537",
     font: {family: "system-ui, sans-serif", color: "#e9f2f2", size: 12},
-    colorway: ["#35d07f", "#39a7ff", "#ffc857", "#ff4b5f", "#78e0dc", "#f78fb3"],
+    colorway: ["#54d4e4", "#a99cfa", "#ffbf80", "#ff788e", "#91dfb4", "#8bbdfe"],
     uirevision: `loggerhead:${lookback}:${timeZone}`, hovermode: "closest", dragmode: "zoom",
     meta: {time_zone: timeZone},
     legend: {orientation: "h", y: 1.04, yanchor: "bottom", x: 0, xanchor: "left"},
     xaxis: {type: "date", anchor: groups.size > 1 ? `y${groups.size}` : "y",
       title: {text: "Local Time"}, tickmode: "array", ...localTimeTicks([start, end], timeZone),
-      rangeslider: {visible: true, thickness: 0.10}, gridcolor: "#26343c", automargin: true},
+      rangeslider: {visible: false}, gridcolor: "#273f54", automargin: true},
   };
   [...groups.values()].forEach((group, index) => {
     const axis = index === 0 ? "yaxis" : `yaxis${index + 1}`;
@@ -249,7 +249,9 @@ export function createPlotsController({
         if (id !== generation || signal.aborted) return;
         const empty = !selection.length ? (catalog.length ? "Open Choose readings and select a sensor or device." : "No readings have been recorded yet.") :
           "No readings in this time range. Try a longer range or another sensor.";
-        state(figure.points ? "ready" : "empty", figure.points ? `${figure.points} points loaded.` : empty);
+        const partial = Object.values(series).some(rows => rows.some(point => point.partial));
+        if (partial) state("partial", "Partial history · SQLite reported damaged records. Showing readable samples.");
+        else state(figure.points ? "ready" : "empty", figure.points ? `${figure.points} samples` : empty);
       });
       await renderQueue;
     } catch (error) {

@@ -277,43 +277,13 @@ class TelemetryStore:
             deadline = time.monotonic() + 5.0
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             for stream in streams:
-                rows = conn.execute(
-                    """
-                    SELECT ts, value, text_value, unit
-                    FROM telemetry
-                    WHERE stream = ? AND ts >= ? AND ts <= ?
-                    ORDER BY ts ASC, id ASC LIMIT ?
-                    """,
-                    (stream, start_ts, end, limit + 1),
-                ).fetchall()
-                if len(rows) > limit:
-                    last = conn.execute(
-                        "SELECT ts FROM telemetry WHERE stream = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1",
-                        (stream, start_ts, end),
-                    ).fetchone()["ts"]
-                    first = rows[0]["ts"]
-                    # Bounded index seeks instead of scanning/ranking every historical row.
-                    # Exact sparse series; dense series retain endpoints with time-uniform samples.
-                    rows = conn.execute(
-                        """
-                        WITH RECURSIVE targets(n, ts) AS (
-                            SELECT 0, ?
-                            UNION ALL SELECT n + 1, ? + (? - ?) * (n + 1) / (? - 1)
-                            FROM targets WHERE n < ? - 2
-                        ), picked(id) AS (
-                            SELECT (SELECT id FROM telemetry
-                                    WHERE stream = ? AND ts >= targets.ts AND ts <= ?
-                                    ORDER BY ts ASC, id ASC LIMIT 1) FROM targets
-                            UNION SELECT id FROM (
-                                SELECT id FROM telemetry WHERE stream = ? AND ts >= ? AND ts <= ?
-                                ORDER BY ts DESC, id DESC LIMIT 1
-                            )
-                        )
-                        SELECT t.ts, t.value, t.text_value, t.unit FROM telemetry t
-                        JOIN picked ON t.id = picked.id ORDER BY t.ts ASC, t.id ASC
-                    """,
-                        (first, first, last, first, limit, limit, stream, last, stream, first, last),
-                    ).fetchall()
+                try:
+                    rows = self._history_rows(conn, stream, start_ts, end, limit)
+                except sqlite3.DatabaseError as exc:
+                    if not self._is_corrupt(exc):
+                        raise
+                    result[stream] = self._recover_history(conn, stream, start_ts, end, limit, deadline)
+                    continue
                 result[stream] = [
                     {
                         "ts": row["ts"],
@@ -323,6 +293,81 @@ class TelemetryStore:
                     for row in rows
                 ]
         return result
+
+    @staticmethod
+    def _history_rows(conn, stream, start_ts, end, limit):
+        rows = conn.execute(
+            """
+            SELECT ts, value, text_value, unit
+            FROM telemetry
+            WHERE stream = ? AND ts >= ? AND ts <= ?
+            ORDER BY ts ASC, id ASC LIMIT ?
+            """,
+            (stream, start_ts, end, limit + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            last = conn.execute(
+                "SELECT ts FROM telemetry WHERE stream = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1",
+                (stream, start_ts, end),
+            ).fetchone()["ts"]
+            first = rows[0]["ts"]
+            # Bounded index seeks instead of scanning/ranking every historical row.
+            # Exact sparse series; dense series retain endpoints with time-uniform samples.
+            rows = conn.execute(
+                """
+                WITH RECURSIVE targets(n, ts) AS (
+                    SELECT 0, ?
+                    UNION ALL SELECT n + 1, ? + (? - ?) * (n + 1) / (? - 1)
+                    FROM targets WHERE n < ? - 2
+                ), picked(id) AS (
+                    SELECT (SELECT id FROM telemetry
+                            WHERE stream = ? AND ts >= targets.ts AND ts <= ?
+                            ORDER BY ts ASC, id ASC LIMIT 1) FROM targets
+                    UNION SELECT id FROM (
+                        SELECT id FROM telemetry WHERE stream = ? AND ts >= ? AND ts <= ?
+                        ORDER BY ts DESC, id DESC LIMIT 1
+                    )
+                )
+                SELECT t.ts, t.value, t.text_value, t.unit FROM telemetry t
+                JOIN picked ON t.id = picked.id ORDER BY t.ts ASC, t.id ASC
+            """,
+                (first, first, last, first, limit, limit, stream, last, stream, first, last),
+            ).fetchall()
+        return rows
+
+    @staticmethod
+    def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
+        return getattr(exc, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_CORRUPT
+
+    @staticmethod
+    def _recover_history(conn, stream, start, end, limit, deadline):
+        # Independent index seeks allow readable time windows to survive a bad page.
+        # Mark all recovered responses, even when the seeks avoid every bad page.
+        points = []
+        for i in range(limit):
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("history recovery timed out")
+            left = start + (end-start) * i / limit
+            right = start + (end-start) * (i+1) / limit
+            upper = "<=" if i == limit-1 else "<"
+            try:
+                row = conn.execute(
+                    f"SELECT ts, value, text_value, unit FROM telemetry WHERE stream=? AND ts>=? AND ts{upper}? "
+                    "ORDER BY ts, id LIMIT 1", (stream, left, right)
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                if not TelemetryStore._is_corrupt(exc):
+                    raise
+                points.append({"ts": left, "value": None, "unavailable": True})
+                continue
+            if row:
+                points.append({"ts": row["ts"], "value": row["value"] if row["value"] is not None else row["text_value"],
+                               "unit": row["unit"]})
+        if points:
+            points[0]["partial"] = True
+        else:
+            points.append({"ts": start, "value": None, "partial": True, "unavailable": True})
+        return points
 
     def stream_catalog(self) -> list[dict[str, Any]]:
         """Cached SQLite catalog; new streams/units/kinds invalidate immediately."""

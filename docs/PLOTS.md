@@ -10,8 +10,8 @@ Plots opens. The default Plotly cloud-sharing button is removed.
 ## Runtime boundaries
 
 Open **Plots**, expand **Readings**, and check the sensors or equipment you
-want to compare. **Time range** selects how much history to fetch. The slider
-zooms within that history, and **Refresh** gets newer samples. Temperature,
+want to compare. **Time range** selects how much history to fetch. Drag across the chart
+to zoom within that history. **Refresh** gets newer samples. Temperature,
 water level and other measurement groups use acquisition data. Equipment
 shows the recorded on/off state. Periodic snapshots are controller samples
 taken on the database logging interval.
@@ -46,16 +46,20 @@ data does not identify individual probes or retain their past display names.
   seeks and retain the first/last row, rather than fetching/scanning an entire
   history in Python. Repeated target hits are deduplicated. Sampling can omit
   brief spikes or state changes; chart history is not a complete event audit.
-  Select a shorter API time range for more detail. Browser range-slider zoom
+  Select a shorter API time range for more detail. Browser zoom
   operates on already returned points and does not fetch additional resolution.
 - History queries use WAL, a 1-second SQLite busy timeout, and a 5-second query
   deadline. A busy/interrupted query returns structured HTTP 503; no partial
-  result is presented as complete. Every connection closes deterministically.
+  result is presented as complete. For SQLite corruption, the reader retries with
+  one indexed seek per time bucket within the same deadline and point budget.
+  Recovered series are marked partial. Unreadable buckets produce gaps, including
+  in equipment and water-level step charts. The reader never repairs the database.
+  Every connection closes deterministically.
 - Units get separate, vertically aligned Y axes with a shared time axis.
   HYDROS/binary strings remain categorical values, including UNKNOWN/INACTIVE.
   Equipment uses OFF/ON steps. State lines use horizontal-then-vertical steps;
   one-point histories use markers. `Plotly.react` and stable `uirevision`
-  preserve zoom until the selected time range changes. The range slider,
+  preserve zoom until the selected time range changes. The
   toolbar pan/zoom, hover, resize, and local PNG export run in the browser.
 
 ## Local Time Display
@@ -70,7 +74,7 @@ Coordinates remain epoch milliseconds, so elapsed time and ordering remain
 correct across daylight-saving changes. Repeated fall-back hours are labeled
 EDT/EST separately; spring-forward labels skip the nonexistent local hour.
 Plotly's timezone-less internal range strings are interpreted as UTC coordinates,
-not as browser-local input. Zoom, pan, range-slider, and resize events update only
+not as browser-local input. Zoom, pan, and resize events update only
 the local tick labels without fetching history or changing zoom/stream selection.
 PNG exports use the same local labels. A browser in a different timezone shows
 that viewer's local time rather than the Pi's timezone.

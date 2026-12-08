@@ -19,6 +19,19 @@ def test_batched_samples_preserve_timestamps_units_types_and_catalog(tmp_path) -
     assert {item["stream"] for item in store.stream_catalog()} == {s[0] for s in samples}
 
 
+def test_corrupt_week_recovers_bounded_samples_and_marks_partial(tmp_path, monkeypatch):
+    store = TelemetryStore(tmp_path / "telemetry.db")
+    store.log_samples([("temp", 74, "F", 10), ("temp", 76, "F", 604799)])
+    def fail(*args):
+        error = sqlite3.DatabaseError("damaged page")
+        error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        raise error
+    monkeypatch.setattr(store, "_history_rows", fail)
+    points = store.history(["temp"], start_ts=0, end_ts=604800, max_points=8)["temp"]
+    assert [p["value"] for p in points] == [74, 76]
+    assert points[0]["partial"]
+
+
 def test_history_downsamples(tmp_path) -> None:
     store = TelemetryStore(tmp_path / "loggerhead.sqlite3")
     start = time.time() - 10
