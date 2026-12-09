@@ -312,7 +312,7 @@ INDEX_HTML = r"""<!doctype html>
     #readings .card { border-top:3px solid #4fbfc3; }
     #readings .value { font-size:clamp(26px,3vw,38px); font-variant-numeric:tabular-nums; }
     #equipment .card,#pumps .card { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:74px; }
-    #equipment .label,#pumps .label { margin:0; }
+    #equipment .label,#pumps .label { margin:0; overflow-wrap:anywhere; }
     #equipment button,#pumps button { border-radius:20px; min-width:58px; }
     @media(min-width:720px) { #plots { display:grid; grid-template-columns:minmax(200px,1fr) auto; gap:8px 24px; }
       #plots[hidden] { display:none; } #plots h2,#plots #plot,#plots p { grid-column:1/-1; }
@@ -405,6 +405,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <nav class="settings-nav" aria-label="Configuration sections">
         <button data-settings="portsPanel" aria-pressed="true" class="active">Sense Ports</button>
+        <button data-settings="outletsPanel" aria-pressed="false">AC Outlets</button>
         <button data-settings="dosingPanel" aria-pressed="false">Dosing</button>
         <button data-settings="atoPanel" aria-pressed="false">Automatic Top Off</button>
         <button data-settings="advancedPanel" aria-pressed="false">Advanced</button>
@@ -414,6 +415,10 @@ INDEX_HTML = r"""<!doctype html>
         <p class="status-line">Choose a port to edit its sensor. Saving Empty clears its settings and keeps its recorded history.</p>
         <div id="sensePortMessage" class="message" role="status"></div>
         <div id="sensePorts" class="port-list"></div>
+      </section>
+      <section id="outletsPanel" hidden>
+        <h3>AC Outlet Names</h3>
+        <div id="outletNames" class="field-grid"></div>
       </section>
       <section id="dosingPanel" hidden>
       <h2>Dosing Pump Configuration</h2>
@@ -445,6 +450,8 @@ INDEX_HTML = r"""<!doctype html>
     let sensorEditorDirty = false;
     let sensorDrafts = [];
     let lastSensePortHash = "";
+    const outletNameEdits = new Map();
+    let outletNamesHash;
     let saveEpoch = 0;
     let savingConfig = false;
     const $ = (id) => document.getElementById(id);
@@ -504,6 +511,11 @@ INDEX_HTML = r"""<!doctype html>
         saveButton.textContent = "Saving...";
         let payload = rawConfigDirty ? JSON.parse($("configText").value) : clone(status.config);
         if (sensorEditorDirty) payload.sense_ports = mergePortDrafts(payload.sense_ports);
+        for (const [id, name] of outletNameEdits) {
+          const outlet = payload.equipment?.find(profile => profile.id === id && profile.driver === "mcp23017_relay");
+          if (!outlet) throw new Error("An edited AC outlet no longer exists in the configuration.");
+          outlet.name = name.trim() || outlet.pin_or_outlet;
+        }
         if (window.loggerheadDosing) payload = window.loggerheadDosing.mergeConfig(payload);
         if (window.loggerheadATO) payload = window.loggerheadATO.mergeConfig(payload);
         const result = await apiPost("/api/config", payload);
@@ -511,6 +523,8 @@ INDEX_HTML = r"""<!doctype html>
         status.sense_ports = result.config.sense_ports;
         status.steppers = result.config.steppers;
         sensorEditorDirty = false;
+        outletNameEdits.clear();
+        renderOutletNames();
         document.dispatchEvent(new CustomEvent("loggerhead:config-saved", {detail: result.config}));
         rawConfigDirty = false;
         $("configText").value = JSON.stringify(result.config, null, 2);
@@ -533,6 +547,8 @@ INDEX_HTML = r"""<!doctype html>
       rawConfigDirty = false;
       sensorEditorDirty = false;
       loadSensePortDrafts(true);
+      outletNameEdits.clear();
+      renderOutletNames();
       document.dispatchEvent(new Event("loggerhead:config-canceled"));
       $("configText").value = JSON.stringify(status.config, null, 2);
       setMessage("configMessage", "Unsaved config changes canceled.");
@@ -680,6 +696,7 @@ INDEX_HTML = r"""<!doctype html>
       $("clock").textContent = new Date(status.time * 1000).toLocaleString();
       if (!rawConfigDirty && document.activeElement !== $("configText")) $("configText").value = JSON.stringify(status.config, null, 2);
       loadSensePortDrafts(false);
+      renderOutletNames();
       $("alarmToggle").textContent = status.config.buzzer.alarm_enabled ? "Alarm Enabled" : "Alarm Disabled";
       $("alarmToggle").className = status.config.buzzer.alarm_enabled ? "filled" : "danger";
       updateSilenceControl();
@@ -687,7 +704,11 @@ INDEX_HTML = r"""<!doctype html>
       $("equipment").innerHTML = Object.values(status.equipment).map(e => {
         const klass = e.on ? "filled" : "hollow";
         const reserved = status.config.ato?.some(p => p.assigned_actuator === e.id && (p.enabled || status.ato?.[p.id]?.faulted));
-        return `<div class="card"><div class="label">${e.id}</div><button class="${klass}" ${reserved && !e.on ? 'disabled title="Reserved by Automatic Top Off"' : ""} onclick="toggleEquipment('${e.id}', ${!e.on})">${e.on ? "ON" : "OFF"}</button></div>`;
+        const profile = status.config.equipment.find(item => item.id === e.id);
+        const outlet = profile?.driver === "mcp23017_relay" ? profile.pin_or_outlet : e.id;
+        const name = profile?.name?.trim();
+        const label = name && name.toLowerCase() !== outlet.toLowerCase() ? `${outlet} · ${name}` : outlet;
+        return `<div class="card"><div class="label">${esc(label)}</div><button class="${klass}" ${reserved && !e.on ? 'disabled title="Reserved by Automatic Top Off"' : ""} data-equipment-id="${esc(e.id)}">${e.on ? "ON" : "OFF"}</button></div>`;
       }).join("");
       $("pumps").innerHTML = status.steppers.map(p => {
         const on = !!status.manual_priming[p.id] || status.stepper_active === p.id;
@@ -708,6 +729,28 @@ INDEX_HTML = r"""<!doctype html>
       if (!$("diagnostics").hidden) renderDiagnostics();
       document.dispatchEvent(new CustomEvent("loggerhead:status", {detail: status}));
     }
+    function renderOutletNames() {
+      const editor = $("outletNames");
+      if (editor.contains(document.activeElement)) return;
+      const outlets = status.config?.equipment?.filter(profile => profile.driver === "mcp23017_relay") ?? [];
+      const fields = outlets.map(profile => [profile.id, profile.pin_or_outlet, outletNameEdits.get(profile.id) ?? profile.name]);
+      const hash = JSON.stringify(fields);
+      if (hash === outletNamesHash) return;
+      outletNamesHash = hash;
+      editor.innerHTML = fields.map(([id, outlet, name]) =>
+        `<label><span>${esc(outlet)}</span><input type="text" aria-label="${esc(outlet)} name" data-outlet="${esc(id)}" value="${esc(name)}"></label>`).join("");
+    }
+    $("outletNames").addEventListener("input", event => {
+      const input = event.target;
+      if (!input.matches("[data-outlet]")) return;
+      outletNameEdits.set(input.dataset.outlet, input.value);
+      outletNamesHash = undefined;
+      setMessage("configMessage", "Unsaved outlet names.");
+    });
+    $("equipment").addEventListener("click", event => {
+      const id = event.target.closest("[data-equipment-id]")?.dataset.equipmentId;
+      if (id) void toggleEquipment(id, !status.equipment[id].on);
+    });
     async function toggleEquipment(id, on) {
       await fetch("/api/equipment", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id, on})});
       await refresh();

@@ -334,8 +334,12 @@ class LoggerheadService:
                        if old_profiles.get(key) != new_profiles.get(key)}
         old_inputs, new_inputs = self._ato_input_ids(previous), self._ato_input_ids(candidate)
         changed_ids.update(old_inputs ^ new_inputs)
-        ato_changed = bool(changed_ids & (old_inputs | new_inputs)) or any(
-            getattr(previous, key) != getattr(candidate, key) for key in ("ato", "steppers", "equipment")
+        # Names are display metadata and must not interrupt a running refill.
+        equipment_changed = [replace(item, name="") for item in previous.equipment] != [
+            replace(item, name="") for item in candidate.equipment
+        ]
+        ato_changed = bool(changed_ids & (old_inputs | new_inputs)) or equipment_changed or any(
+            getattr(previous, key) != getattr(candidate, key) for key in ("ato", "steppers")
         )
         with self._prime_lock:
             removed = {item.id for item in previous.dosing} - {item.id for item in candidate.dosing}

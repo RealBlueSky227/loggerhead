@@ -493,12 +493,18 @@ def test_config_change_blocks_on_unstopped_worker(controller, monkeypatch):
         wait_for(lambda: not service.ato.jobs)
 
 
-def test_port_rename_preserves_active_refill_and_sensor_workers(controller):
+@pytest.mark.parametrize("target", ["sense_port", "outlet"])
+def test_rename_preserves_active_refill_and_sensor_workers(controller, target):
     controller.ato.tick()
     wait_for(lambda: controller.state.equipment['ac1'].on)
     job = controller.ato.jobs['topoff']
     worker = controller._sensor_workers['sense_port_1_water']
-    controller.set_sense_port(1, {"name": "Sump optical"})
+    if target == "sense_port":
+        controller.set_sense_port(1, {"name": "Sump optical"})
+    else:
+        payload = asdict(controller.config)
+        next(item for item in payload["equipment"] if item["id"] == "ac1")["name"] = "Refill pump"
+        controller.update_config(payload)
     assert controller.ato.jobs['topoff'] is job
     assert controller.ato._stop_condition(job) is None
     assert controller._sensor_workers['sense_port_1_water'] is worker
