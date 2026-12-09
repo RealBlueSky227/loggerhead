@@ -448,7 +448,7 @@ class ATOManager:
             levels = ato_levels(sensor)
             stop = profile.stop_level or levels[1]
             value = observed.water_levels[profile.primary_level_sensor]
-            if value == LevelState.WET:
+            if value == LevelState.WET and LevelState.SUBMERGED in levels:
                 value = LevelState.SUBMERGED
             if value not in levels or levels.index(value) < levels.index(stop):
                 raise RuntimeError('Restore primary water level to the stop threshold before reset.')

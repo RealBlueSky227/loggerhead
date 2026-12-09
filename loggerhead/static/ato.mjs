@@ -6,11 +6,15 @@ const DEFAULTS = {enabled:false, start_level:"dry", stop_level:null, max_run_tim
 
 export function waterSensors(config) {
   return [...(config.water_level_sensors || []), ...(config.sense_ports || [])
-    .filter(port => ["binary", "hydros_triple"].includes(port.device))
+    .filter(port => ["binary", "hydros_triple", "hydros_skimmer"].includes(port.device))
     .map(port => ({id:`sense_port_${port.number}_water`, name:port.name || `Sense Port ${port.number}`,
-      sense_port:port.number, driver:port.device === "binary" ? "binary" : "hydros_triple_pwm"}))];
+      sense_port:port.number, driver:port.device}))];
 }
-export const levelsFor = sensor => sensor?.driver === "binary" ? ["dry", "submerged"] : ["dry", "low", "normal", "high"];
+export function levelsFor(sensor) {
+  if (sensor?.driver === "binary") return ["dry", "submerged"];
+  if (sensor?.driver === "hydros_skimmer") return ["dry", "wet"];
+  return ["dry", "low", "normal", "high"];
+}
 
 export function validateATO(config) {
   const sensors = waterSensors(config), used = new Set(), ids = new Set();

@@ -453,6 +453,7 @@ INDEX_HTML = r"""<!doctype html>
     const DEVICE_OPTIONS = [
       ["empty", "Empty"],
       ["hydros_triple", "HYDROS triple optical PWM"],
+      ["hydros_skimmer", "HYDROS Skimmer Sensor"],
       ["binary", "Binary float/switch"],
       ["ds18b20", "DS18B20 temperature"],
       ["analog", "Analog voltage"],
@@ -773,10 +774,15 @@ INDEX_HTML = r"""<!doctype html>
           selectField(port, "equipment_type", "Equipment type", EQUIPMENT_TYPES),
         );
       }
-      if (port.device === "hydros_triple" || port.device === "binary") {
+      const waterLevels = {
+        hydros_triple: ["dry", "low", "normal", "high"],
+        hydros_skimmer: ["dry", "wet"],
+        binary: ["dry", "submerged"],
+      }[port.device];
+      if (waterLevels) {
         fields.push(
           selectField(port, "desired_state", "Desired state for alerts", LEVEL_OPTIONS.filter(([value]) =>
-            (port.device === "binary" ? ["dry","submerged"] : ["dry","low","normal","high"]).includes(value) || value === port.desired_state)),
+            waterLevels.includes(value) || value === port.desired_state)),
           textField(port, "alert_wait", "Alert delay seconds", "number"),
           textField(port, "alert_frequency", "Alert repeat seconds", "number"),
         );
@@ -787,6 +793,7 @@ INDEX_HTML = r"""<!doctype html>
           textField(port, "debounce_samples", "Debounce samples", "number"),
         );
       }
+      if (port.device === "hydros_skimmer") fields.push(textField(port, "debounce_samples", "Debounce samples (1–10)", "number"));
       if (port.device === "binary") fields.push(checkboxField(port, "invert_binary", "Invert input"));
       if (port.device === "analog") {
         fields.push(
@@ -807,6 +814,7 @@ INDEX_HTML = r"""<!doctype html>
       if (key === "device" && value !== port.device) {
         Object.assign(port, clone(status.sense_port_defaults), {number, device: value});
         if (value === "binary") port.desired_state = "submerged";
+        if (value === "hydros_skimmer") port.desired_state = "dry";
       } else port[key] = value;
       sensorEditorDirty = true;
       setMessage("sensePortMessage", "Unsaved sensor changes.");

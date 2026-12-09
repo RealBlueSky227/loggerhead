@@ -5,6 +5,7 @@ import logging
 import math
 import signal
 import sqlite3
+import statistics
 import threading
 import time
 import uuid
@@ -22,6 +23,7 @@ from .config import (
     SensePortDevice,
     SensePortProfile,
     StepperProfile,
+    WaterLevelSensorProfile,
     _migrate_raw_config,
     apply_config_migrations,
     from_dict,
@@ -46,6 +48,7 @@ from .drivers import (
     HardwareUnavailable,
     HostHealthMonitor,
     HydrosPulseReader,
+    HydrosSkimmerClassifier,
     HydrosTripleClassifier,
     KasaHS300Client,
     MCP23017RelayBoard,
@@ -1095,6 +1098,15 @@ class LoggerheadService:
                 )
                 continue
 
+            if sensor.driver == WaterLevelDriver.HYDROS_SKIMMER:
+                def read_skimmer(stop: threading.Event, sensor=sensor) -> SensorReadResult:
+                    return self._read_skimmer(sensor, stop)
+
+                specs.append(SensorWorkerSpec(
+                    sensor.id, "water", interval, stale_after, read_skimmer, read_timeout_seconds=stale_after
+                ))
+                continue
+
             def read_hydros(stop: threading.Event, sensor=sensor, interval=interval, ato_input=ato_input) -> SensorReadResult:
                 reader = self._hydros_readers.get(sensor.id)
                 if reader is None:
@@ -1134,6 +1146,37 @@ class LoggerheadService:
                 )
             )
         return specs
+
+    def _read_skimmer(self, sensor: WaterLevelSensorProfile, stop: threading.Event) -> SensorReadResult:
+        port = SENSE_PORTS[sensor.sense_port]
+        samples = []
+        for index in range(sensor.debounce_samples):
+            if stop.wait(0.03 if index else 0):
+                raise HardwareUnavailable("HYDROS skimmer reading cancelled.")
+            with self._i2c_lock:
+                voltage = 3.019 if self.simulation else self.analog_reader.read_voltage(port.ads1115_address, port.analog_channel)
+            samples.append(voltage)
+
+        states = {HydrosSkimmerClassifier.classify(sample) for sample in samples}
+        level = next(iter(states)) if len(states) == 1 else LevelState.UNKNOWN
+        diagnostics = {
+            "driver": sensor.driver.value,
+            "raw_voltage": statistics.median(samples),
+            "min_voltage": min(samples),
+            "max_voltage": max(samples),
+            "ads1115_address": port.ads1115_address,
+            "analog_channel": port.analog_channel,
+            "voltage_windows": {state.value: window for state, window in HydrosSkimmerClassifier.WINDOWS.items()},
+        }
+        if level == LevelState.INACTIVE:
+            return SensorReadResult(sensor.id, "water", level.value, data_status="disconnected",
+                                    error="HYDROS skimmer signal is missing or below its connected voltage range.",
+                                    metadata=diagnostics)
+        if level == LevelState.UNKNOWN:
+            return SensorReadResult(sensor.id, "water", level.value, data_status="read_error",
+                                    error="HYDROS skimmer voltage is unstable or outside a known state.",
+                                    metadata=diagnostics)
+        return SensorReadResult(sensor.id, "water", level.value, metadata=diagnostics)
 
     @staticmethod
     def _ato_input_ids(config: AppConfig) -> set[str]:
@@ -1713,6 +1756,11 @@ class LoggerheadService:
             try:
                 if sensor.driver == WaterLevelDriver.BINARY:
                     level = self._binary_readers[sensor.id].read_state()
+                elif sensor.driver == WaterLevelDriver.HYDROS_SKIMMER:
+                    sample = self._read_skimmer(sensor, self._stop)
+                    if sample.data_status != "online":
+                        raise HardwareUnavailable(sample.error)
+                    level = LevelState(sample.value)
                 else:
                     reader = self._hydros_readers.get(sensor.id)
                     if reader is None:

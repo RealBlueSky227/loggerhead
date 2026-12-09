@@ -202,6 +202,39 @@ def test_restart_removes_legacy_live_disk_counters_and_preserves_history(tmp_pat
     assert any(item["stream"] == "health.disk_used" for item in restarted.history_streams())
 
 
+@pytest.mark.parametrize(
+    ("samples", "level", "status"),
+    [
+        ([3.012, 3.019, 3.021], LevelState.DRY, "online"),
+        ([0.762, 0.766, 0.768], LevelState.WET, "online"),
+        ([0.401, 0.403, 0.417], LevelState.INACTIVE, "disconnected"),
+        ([1.2, 1.2, 1.2], LevelState.UNKNOWN, "read_error"),
+        ([3.02, 0.77, 3.01], LevelState.UNKNOWN, "read_error"),
+        ([float("nan"), 0.77, 0.77], LevelState.UNKNOWN, "read_error"),
+    ],
+)
+def test_hydros_skimmer_worker_reads_port_3_analog_and_classifies(tmp_path, monkeypatch, samples, level, status):
+    service = make_service(tmp_path)
+    service.set_sense_port(3, {"device": "hydros_skimmer", "name": "Skimmer", "check_frequency": 2})
+    service.simulation = False
+    calls = []
+    voltages = iter(samples)
+
+    def read_voltage(address, channel):
+        calls.append((address, channel))
+        return next(voltages)
+
+    monkeypatch.setattr(service.analog_reader, "read_voltage", read_voltage)
+    sensor = service._sensor_workers["sense_port_3_water"]
+    result = sensor.spec.read(threading.Event())
+    assert calls == [(0x48, 2)] * 3
+    assert result.value == level.value
+    assert result.data_status == status
+    assert sensor.spec.check_frequency == 2
+    assert service.config.sense_ports[2].desired_state == LevelState.DRY
+    assert service._desired_kernel_one_wire_pins(service.config) == set()
+
+
 def test_restart_reconciles_removed_sensor_alarms_without_losing_history(tmp_path) -> None:
     service = make_service(tmp_path)
     alarm_id = "temperature:sense_port_2_temperature"

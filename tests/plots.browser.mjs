@@ -208,6 +208,11 @@ try {
   await configTab.click();
   await port.locator("summary").click();
   assert.match(await port.locator("summary").textContent(), /Port 1 · Empty/);
+  await port.getByLabel("Device", {exact:true}).selectOption("hydros_skimmer");
+  const desired = port.getByLabel("Desired state for alerts", {exact:true});
+  assert.equal(await desired.inputValue(), "dry");
+  assert.deepEqual(await desired.locator("option").evaluateAll(options => options.map(option => option.value)), ["dry","wet"]);
+  assert.equal((await save()).device, "hydros_skimmer");
   await port.getByLabel("Device", {exact:true}).selectOption("binary");
   assert.equal(await port.getByLabel("Desired state for alerts").inputValue(), "submerged");
   assert.equal(await port.getByLabel("Name", {exact:true}).inputValue(), "");

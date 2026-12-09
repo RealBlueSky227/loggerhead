@@ -45,6 +45,25 @@ class HardwareFault(RuntimeError):
     """Raised when actuator hardware cannot be proven to be in the requested state."""
 
 
+class HydrosSkimmerClassifier:
+    """Decode the voltage at the Loggerhead ADC after the SensePort divider."""
+
+    # Windows leave guard bands between measured clusters. The low window
+    # also covers a missing 5 V supply or a shorted signal line.
+    WINDOWS = {
+        LevelState.INACTIVE: (-0.05, 0.55),
+        LevelState.WET: (0.60, 1.05),
+        LevelState.DRY: (2.65, 3.30),
+    }
+
+    @classmethod
+    def classify(cls, voltage: float) -> LevelState:
+        for state, (low, high) in cls.WINDOWS.items():
+            if low <= voltage <= high:
+                return state
+        return LevelState.UNKNOWN
+
+
 class HydrosTripleClassifier:
     """Classifies Hydros Triple PWM periods into water-level states.
 

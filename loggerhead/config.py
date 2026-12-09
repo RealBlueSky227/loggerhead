@@ -34,6 +34,7 @@ SUPPORTED_MICROSTEPS = {1, 2, 4, 8, 16, 32, 64, 128, 256}
 class SensePortDevice(StrEnum):
     EMPTY = "empty"
     HYDROS_TRIPLE = "hydros_triple"
+    HYDROS_SKIMMER = "hydros_skimmer"
     BINARY = "binary"
     DS18B20 = "ds18b20"
     ANALOG = "analog"
@@ -408,6 +409,8 @@ def apply_config_migrations(config: AppConfig) -> None:
             config.sense_ports[index] = SensePortProfile(port.number)
         if port.device == SensePortDevice.DS18B20:
             port.sensor_id = ""
+        if port.device == SensePortDevice.HYDROS_SKIMMER and port.desired_state == LevelState.NORMAL:
+            port.desired_state = LevelState.DRY
     for sensor in config.temperature_sensors:
         if sensor.driver == TemperatureDriver.ONE_WIRE_BUS:
             sensor.sensor_id = ""
@@ -474,6 +477,10 @@ def validate_config(config: AppConfig) -> None:
         require_sense_port(item.sense_port)
         _validate_water_profile(item)
     _validate_digital_sensor_ownership(materialized_temperature, materialized_water)
+    analog_ports = {sensor.sense_port for sensor in materialized_analog}
+    for sensor in materialized_water:
+        if sensor.driver == WaterLevelDriver.HYDROS_SKIMMER and sensor.sense_port in analog_ports:
+            raise DiagnosticHalt(f"Sense Port {sensor.sense_port} analog input is already assigned to another sensor.")
     for item in config.steppers:
         require_stepper(item.assignment)
         if item.hold_current_ma < 0:
@@ -621,6 +628,8 @@ def validate_config(config: AppConfig) -> None:
 def ato_levels(sensor: WaterLevelSensorProfile) -> tuple[LevelState, ...]:
     if sensor.driver == WaterLevelDriver.BINARY:
         return (LevelState.DRY, LevelState.SUBMERGED)
+    if sensor.driver == WaterLevelDriver.HYDROS_SKIMMER:
+        return (LevelState.DRY, LevelState.WET)
     return (LevelState.DRY, LevelState.LOW, LevelState.NORMAL, LevelState.HIGH)
 
 
@@ -680,6 +689,11 @@ def _validate_water_profile(item: WaterLevelSensorProfile) -> None:
         raise DiagnosticHalt(f"Water level sensor {item.id} activity timeout must be greater than zero.")
     if item.debounce_samples <= 0:
         raise DiagnosticHalt(f"Water level sensor {item.id} debounce samples must be greater than zero.")
+    if item.driver == WaterLevelDriver.HYDROS_SKIMMER:
+        if item.desired_state not in {LevelState.DRY, LevelState.WET}:
+            raise DiagnosticHalt(f"Skimmer sensor {item.id} must use Dry or Wet as its desired state.")
+        if item.debounce_samples > 10:
+            raise DiagnosticHalt(f"Skimmer sensor {item.id} debounce samples cannot exceed 10.")
 
 
 def _validate_digital_sensor_ownership(
@@ -732,14 +746,19 @@ def materialized_temperature_sensors(config: AppConfig) -> list[TemperatureSenso
 
 def materialized_water_level_sensors(config: AppConfig) -> list[WaterLevelSensorProfile]:
     sensors = list(config.water_level_sensors)
+    drivers = {
+        SensePortDevice.HYDROS_TRIPLE: WaterLevelDriver.HYDROS_TRIPLE,
+        SensePortDevice.HYDROS_SKIMMER: WaterLevelDriver.HYDROS_SKIMMER,
+        SensePortDevice.BINARY: WaterLevelDriver.BINARY,
+    }
     for port in config.sense_ports:
-        if port.device not in {SensePortDevice.HYDROS_TRIPLE, SensePortDevice.BINARY}:
+        if port.device not in drivers:
             continue
         sensors.append(
             WaterLevelSensorProfile(
                 f"sense_port_{port.number}_water",
                 port.display_name,
-                WaterLevelDriver.HYDROS_TRIPLE if port.device == SensePortDevice.HYDROS_TRIPLE else WaterLevelDriver.BINARY,
+                drivers[port.device],
                 port.number,
                 desired_state=port.desired_state,
                 alert_wait=port.alert_wait,

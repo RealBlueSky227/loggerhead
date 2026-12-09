@@ -24,6 +24,7 @@ class TemperatureDriver(StrEnum):
 class WaterLevelDriver(StrEnum):
     BINARY = "binary"
     HYDROS_TRIPLE = "hydros_triple"
+    HYDROS_SKIMMER = "hydros_skimmer"
 
 
 class EquipmentKind(StrEnum):
