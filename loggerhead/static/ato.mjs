@@ -1,3 +1,5 @@
+import {formatValue} from "./format.mjs";
+
 const clone = value => JSON.parse(JSON.stringify(value));
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const DEFAULTS = {enabled:false, start_level:"dry", stop_level:null, max_run_time:60, max_refill_ml:0, max_daily_ml:0};
@@ -113,11 +115,11 @@ export function mountATO(doc, bridge, post) {
       return `<div class="card"><div class="label">${esc(profile.name)} | ${profile.enabled ? "Enabled" : "Disabled"}</div><div class="value ${state.faulted ? "hot" : ""}">${esc(state.status || "IDLE")}</div>
         <div class="status-line">Primary: ${esc(state.primary || "unknown")} | Backup: ${esc(state.backup || "unknown")}</div>
         <div class="status-line">Start: ${esc(profile.start_level || "dry")} | Stop: ${esc(profile.stop_level || levelsFor(sensor)[1])}</div>
-        <div class="status-line">${esc(device?.name || profile.assigned_actuator)} | ${Number(state.elapsed_seconds || 0).toFixed(1)} s${profile.actuator_device_type==="stepper" ? ` | ${Number(state.dispensed_ml || 0).toFixed(3)} ml estimated` : ""}</div>
+        <div class="status-line">${esc(device?.name || profile.assigned_actuator)} | ${formatValue(state.elapsed_seconds || 0, {unit:'s'})}${profile.actuator_device_type==="stepper" ? ` | ${formatValue(state.dispensed_ml || 0, {unit:'ml'})} estimated` : ""}</div>
         <div class="status-line">${esc(state.fault_reason || state.waiting_reason || state.stop_reason || "")}</div>${state.faulted ? `<button data-ato-reset="${esc(profile.id)}" ${state.running ? "disabled" : ""}>Reset Fault</button>` : ""}</div>`;
     }).join("");
     const records=status.ato_runtime?.recent_runs || [];
-    history.innerHTML=records.length ? `<div class="ato-table"><table><thead><tr><th>Started</th><th>ATO</th><th>Duration</th><th>Estimated ml</th><th>Possible ml</th><th>Stop reason</th></tr></thead><tbody>${records.map(row=>`<tr><td>${esc(new Date(row.started_at*1000).toLocaleString())}</td><td>${esc(row.profile_id)}</td><td>${Number(row.duration).toFixed(1)} s</td><td>${row.steps_per_ml ? (row.confirmed_steps/row.steps_per_ml).toFixed(3) : "N/A"}</td><td>${row.steps_per_ml ? Number(row.charged_ml).toFixed(3) : "N/A"}</td><td>${esc(row.reason)}</td></tr>`).join("")}</tbody></table></div>` : '<div class="status-line">No refill history.</div>';
+    history.innerHTML=records.length ? `<div class="ato-table"><table><thead><tr><th>Started</th><th>ATO</th><th>Duration</th><th>Estimated ml</th><th>Possible ml</th><th>Stop reason</th></tr></thead><tbody>${records.map(row=>`<tr><td>${esc(new Date(row.started_at*1000).toLocaleString())}</td><td>${esc(row.profile_id)}</td><td>${formatValue(row.duration, {unit:'s'})}</td><td>${row.steps_per_ml ? formatValue(row.confirmed_steps/row.steps_per_ml, {unit:'ml'}) : "N/A"}</td><td>${row.steps_per_ml ? formatValue(row.charged_ml, {unit:'ml'}) : "N/A"}</td><td>${esc(row.reason)}</td></tr>`).join("")}</tbody></table></div>` : '<div class="status-line">No refill history.</div>';
   }
   root.addEventListener("input", event=>{
     const el=event.target; if(!el.dataset.key)return;

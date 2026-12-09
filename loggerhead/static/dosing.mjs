@@ -1,5 +1,7 @@
 const clone = value => JSON.parse(JSON.stringify(value));
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[char]));
+import {formatValue} from "./format.mjs";
+
 const numericPumpFields = ["steps_per_ml", "manual_speed_steps_per_second", "dose_speed_steps_per_second", "manual_max_seconds", "manual_max_steps"];
 const numericScheduleFields = ["daily_volume_ml", "doses_per_day", "max_dose_ml", "max_run_seconds"];
 const number = (value, label, {integer=false, zero=false, max=Infinity}={}) => {
@@ -167,7 +169,7 @@ export function mountDosingEditor(doc, bridge, post) {
       const id=row.dataset.schedule, schedule=model.schedules.find(item=>item.id===id);
       const pump=model.pumps.find(item=>item.id===schedule.actuator);
       const ml=Number(schedule.daily_volume_ml)/Number(schedule.doses_per_day), steps=pump ? Math.floor(ml*Number(pump.steps_per_ml)) : 0;
-      row.querySelector("[data-summary]").textContent=Number.isFinite(ml) ? `${ml.toFixed(3)} ml requested per dose | ${steps} steps | ${pump ? (steps/Number(pump.dose_speed_steps_per_second || 400)).toFixed(1) : "-"} s estimated` : "Set a positive dose count.";
+      row.querySelector("[data-summary]").textContent=Number.isFinite(ml) ? `${formatValue(ml, {unit:'ml'})} requested per dose | ${formatValue(steps)} steps | ${pump ? formatValue(steps/Number(pump.dose_speed_steps_per_second || 400), {unit:"s"}) : "—"} estimated` : "Set a positive dose count.";
       const runtime=model.status.dosing?.schedules.find(item=>item.id===id), active=model.status.dosing?.active?.schedule_id===id;
       const unsaved=model.added.has(id) || model.edits.dosing.has(id) || model.edits.steppers.has(schedule.actuator);
       row.querySelector("[data-runtime]").textContent=unsaved ? "Unsaved schedule" : runtime?.fault || (runtime?.paused ? "Paused" : active ? "Dosing" : schedule.enabled ? `Next: ${date(runtime?.next_ts)}` : "Disabled");
@@ -181,7 +183,7 @@ export function mountDosingEditor(doc, bridge, post) {
       row.querySelector("[data-preview]").innerHTML=preview ? preview.slots.map(ts=>`<li>${escapeHTML(date(ts))}</li>`).join("") : "";
     }
     const history=doc.getElementById("dosingHistory"), records=model.status.dosing?.recent_runs || [];
-    history.innerHTML=records.length ? `<div class="dosing-table"><table><thead><tr><th>Started</th><th>Schedule</th><th>Pump</th><th>Requested ml</th><th>Verified steps</th><th>Status</th></tr></thead><tbody>${records.map(row=>`<tr><td>${escapeHTML(date(row.started_at))}</td><td>${escapeHTML(row.schedule_id)}</td><td>${escapeHTML(row.pump_id)}</td><td>${escapeHTML(row.requested_ml)}</td><td>${escapeHTML(row.confirmed_steps)} / ${escapeHTML(row.requested_steps)}</td><td title="${escapeHTML(row.error)}">${escapeHTML(row.status)}</td></tr>`).join("")}</tbody></table></div>` : '<div class="status-line">No scheduled dosing runs.</div>';
+    history.innerHTML=records.length ? `<div class="dosing-table"><table><thead><tr><th>Started</th><th>Schedule</th><th>Pump</th><th>Requested ml</th><th>Verified steps</th><th>Status</th></tr></thead><tbody>${records.map(row=>`<tr><td>${escapeHTML(date(row.started_at))}</td><td>${escapeHTML(row.schedule_id)}</td><td>${escapeHTML(row.pump_id)}</td><td>${escapeHTML(formatValue(Number(row.requested_ml), {unit:'ml'}))}</td><td>${escapeHTML(formatValue(row.confirmed_steps))} / ${escapeHTML(formatValue(row.requested_steps))}</td><td title="${escapeHTML(row.error)}">${escapeHTML(row.status)}</td></tr>`).join("")}</tbody></table></div>` : '<div class="status-line">No scheduled dosing runs.</div>';
   }
   function render() { renderPumps(); renderSchedules(); updateRuntime(); }
   function statusChanged(status) {

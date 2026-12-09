@@ -20,6 +20,7 @@ LOGGER = logging.getLogger(__name__)
 STATIC_ROOT = Path(__file__).with_name("static")
 STATIC_ASSETS = {
     "/static/plots.mjs": ("plots.mjs", "text/javascript; charset=utf-8"),
+    "/static/format.mjs": ("format.mjs", "text/javascript; charset=utf-8"),
     "/static/dosing.mjs": ("dosing.mjs", "text/javascript; charset=utf-8"),
     "/static/ato.mjs": ("ato.mjs", "text/javascript; charset=utf-8"),
     "/static/vendor/plotly-basic-4.1.2.min.js": ("vendor/plotly-basic-4.1.2.min.js", "text/javascript; charset=utf-8"),
@@ -319,6 +320,15 @@ INDEX_HTML = r"""<!doctype html>
     #plot[data-state="error"] { visibility:hidden; height:0!important; }
     #plotMessage { font-size:.88rem; }
     #plotMessage.ok { color:#acc7d6; }
+    .alarm-cards .value { font-size:1rem; line-height:1.5; }
+    #notifications { margin-top:12px; }
+    .diagnostic-fields { margin:6px 0; font-size:.88rem; }
+    .diagnostic-fields > div { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);
+      gap:12px; padding:6px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+    .diagnostic-fields dt { color:var(--muted); }
+    .diagnostic-fields dd { margin:0; }
+    .diagnostic-card { min-width:0; }
+    .diagnostic-card summary { overflow-wrap:anywhere; }
     #plots:has([data-state="partial"]) #plotMessage { color:var(--warn); }
     @media(max-width:640px) { header .tabs { width:100%; } [data-tab] { flex:1; padding:8px 3px; } }
   </style>
@@ -355,7 +365,11 @@ INDEX_HTML = r"""<!doctype html>
       <span id="atoMessage" class="message" role="status"></span>
       <div id="atoOverview" class="grid"></div>
       <h2>Alarms</h2>
-      <div id="alarms" class="grid"></div>
+      <div id="alarms" class="grid alarm-cards"></div>
+      <details id="notifications">
+        <summary id="notificationSummary">Notifications</summary>
+        <div id="notificationList" class="grid alarm-cards"></div>
+      </details>
     </section>
     <section id="plots" hidden>
       <h2>Reading history</h2>
@@ -421,9 +435,11 @@ INDEX_HTML = r"""<!doctype html>
       <section id="advancedPanel" hidden><h3>Raw configuration</h3><textarea id="configText" aria-label="Raw configuration"></textarea></section>
     </section>
   </main>
-  <script>
+  <script type="module">
+    import {formatValue} from "/static/format.mjs";
     let status = {};
     let lastStatusAt = 0;
+    let notificationSignature;
     let refreshInFlight = false;
     let rawConfigDirty = false;
     let sensorEditorDirty = false;
@@ -454,6 +470,7 @@ INDEX_HTML = r"""<!doctype html>
     document.querySelectorAll("[data-tab]").forEach(btn => btn.onclick = () => {
       document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("active", b === btn));
       ["dash","plots","diagnostics","config"].forEach(id => $(id).hidden = id !== btn.dataset.tab);
+      if (btn.dataset.tab === "diagnostics" && status.diagnostics) renderDiagnostics();
       if (btn.dataset.tab === "plots") {
         document.dispatchEvent(new Event("loggerhead:plots-open"));
       }
@@ -534,6 +551,54 @@ INDEX_HTML = r"""<!doctype html>
     function card(label, value, cls="", detail="") {
       return `<div class="card ${cls}"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div>${detail ? `<div class="status-line">${esc(detail)}</div>` : ""}</div>`;
     }
+    const fieldLabel = key => key.replace(/_bytes$/, "").replaceAll("_", " ");
+    function diagnosticFields(fields, path, unit = "") {
+      const rows = Object.entries(fields).map(([key, value]) =>
+        `<div><dt>${esc(fieldLabel(key))}</dt><dd>${diagnosticValue(value, key, [...path, key], key === "value" ? unit : "")}</dd></div>`);
+      return `<dl class="diagnostic-fields">${rows.join("")}</dl>`;
+    }
+    function diagnosticValue(value, key, path, unit = "") {
+      if (Array.isArray(value)) {
+        return value.map((item, index) => diagnosticValue(item, key, [...path, index])).join(" · ") || "—";
+      }
+      if (value && typeof value === "object") {
+        return `<details data-field="${esc(JSON.stringify(path))}"><summary>${Object.keys(value).length} fields</summary>${diagnosticFields(value, path, value.unit)}</details>`;
+      }
+      return esc(formatValue(value, {key, unit}));
+    }
+    function renderDiagnostics() {
+      $("healthGrid").innerHTML = Object.values(status.readings).filter(r => r.id.startsWith("health_")).map(r =>
+        card(fieldLabel(r.id.slice(7)), formatValue(r.value, {key:r.id, unit:r.unit}))).join("");
+      const grid = $("diagnosticGrid");
+      const expanded = new Set([...grid.querySelectorAll("details[open]")].map(el => el.dataset.field));
+      grid.innerHTML = Object.entries(status.diagnostics).map(([key, value]) => {
+        if (value && typeof value === "object") {
+          return `<details class="card diagnostic-card" data-field="${esc(JSON.stringify([key]))}"><summary>${esc(fieldLabel(key))}</summary>${diagnosticFields(value, [key])}</details>`;
+        }
+        return card(fieldLabel(key), formatValue(value, {key}));
+      }).join("");
+      for (const details of grid.querySelectorAll("details")) details.open = expanded.has(details.dataset.field);
+      $("events").innerHTML = status.events.map(e => card(fieldLabel(e.category), e.message, "diag",
+        formatValue(e.ts, {key:"event_ts"}))).join("");
+    }
+    function renderNotifications() {
+      const items = status.notifications ?? status.events.filter(event => ["alarm", "alarm_recovered"].includes(event.category));
+      const signature = JSON.stringify(items);
+      if (signature === notificationSignature) return;
+      notificationSignature = signature;
+      $("notificationSummary").textContent = items.length ? `Notifications (${items.length})` : "Notifications";
+      $("notificationList").innerHTML = items.map(event => {
+        const recovery = event.category === "alarm_recovered";
+        let detail = formatValue(event.ts, {key:"event_ts"});
+        if (recovery && event.payload) {
+          try {
+            const payload = typeof event.payload === "string" ? JSON.parse(event.payload) : event.payload;
+            if (payload.fault) detail += ` · ${payload.fault}`;
+          } catch { /* Legacy event without structured details. */ }
+        }
+        return card(recovery ? "Recovered" : "Alarm", event.message, recovery ? "" : "alarm", detail);
+      }).join("") || card("Notifications", "No recent alarm events");
+    }
     function healthFor(id) {
       return status.sensor_health?.[id] || {status: "initializing", last_error: ""};
     }
@@ -568,7 +633,7 @@ INDEX_HTML = r"""<!doctype html>
         if (reading.value > 82 && sensor.main) cls = "hot";
         if (reading.value < 74 && sensor.main) cls = "cold";
       }
-      return card(sensor.name, `${reading.value} ${reading.unit || ""}`, cls);
+      return card(sensor.name, formatValue(reading.value, {key:reading.id, unit:reading.unit}), cls);
     }
     function setHeartbeat(ok, text) {
       $("heartbeatDot").className = `dot ${ok ? "ok" : "bad"}`;
@@ -623,10 +688,10 @@ INDEX_HTML = r"""<!doctype html>
         const next = runtime.next_ts ? new Date(runtime.next_ts * 1000).toLocaleString() : "No upcoming dose";
         return `<div class="card"><div class="label">${esc(profile.name)}</div><div class="value ${runtime.fault ? "hot" : ""}">${state}</div><div class="status-line">${esc(runtime.paused || runtime.fault ? runtime.fault || "Paused" : `Next: ${next}`)}</div><button data-dose-id="${esc(profile.id)}" data-dose-action="${runtime.fault ? "reset" : runtime.paused ? "resume" : "pause"}">${runtime.fault ? "Reset Fault" : runtime.paused ? "Resume" : active ? "Stop / Pause" : "Pause"}</button></div>`;
       }).join("");
-      $("alarms").innerHTML = Object.values(status.alarms).filter(a => a.active).map(a => card(a.priority, a.message, "alarm")).join("") || card("ok", "No active alarms");
-      $("healthGrid").innerHTML = Object.values(status.readings).filter(r => r.id.startsWith("health_")).map(r => card(r.id.replace("health_", "").replaceAll("_", " "), r.value)).join("");
-      $("diagnosticGrid").innerHTML = Object.entries(status.diagnostics).map(([k, v]) => card(k.replaceAll("_", " "), typeof v === "object" ? JSON.stringify(v) : v, "diag")).join("");
-      $("events").innerHTML = status.events.map(e => card(e.category, e.message, "diag")).join("");
+      $("alarms").innerHTML = Object.values(status.alarms).filter(a => a.active).map(a =>
+        card(a.priority, a.message, "alarm", formatValue(a.first_seen, {key:"first_seen_ts"}))).join("") || card("ok", "No active alarms");
+      renderNotifications();
+      if (!$("diagnostics").hidden) renderDiagnostics();
       document.dispatchEvent(new CustomEvent("loggerhead:status", {detail: status}));
     }
     async function toggleEquipment(id, on) {
@@ -769,6 +834,7 @@ INDEX_HTML = r"""<!doctype html>
       $("silence").className = remaining > 0 ? "filled" : "hollow";
       $("silence").textContent = remaining > 0 ? `Silenced ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}` : "Silence";
     }
+    Object.assign(window, {refresh, toggleEquipment, togglePrime, updatePortDraft});
     window.loggerheadConfigBridge = {getStatus: () => status, getPortDrafts: () => sensorEditorDirty ? sensorDrafts : null};
     document.addEventListener("loggerhead:refresh-request", () => refresh());
     refresh(); setInterval(refresh, 2000);

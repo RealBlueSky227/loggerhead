@@ -13,6 +13,7 @@ from loggerhead.drivers import (
     Buzzer,
     HardwareFault,
     HardwareUnavailable,
+    HostHealthMonitor,
     HydrosPulseReader,
     HydrosTripleClassifier,
     KasaHS300Client,
@@ -23,6 +24,12 @@ from loggerhead.drivers import (
 )
 from loggerhead.hardware import RELAYS, STEPPERS, AlarmPriority, DiagnosticHalt, LevelState
 from loggerhead.onewire import OneWireOverlayResult
+
+
+def test_linux_disk_usage_reports_bytes(monkeypatch):
+    stats = types.SimpleNamespace(f_blocks=100, f_bfree=20, f_bavail=15, f_frsize=4096)
+    monkeypatch.setattr("loggerhead.drivers.os.statvfs", lambda _root: stats, raising=False)
+    assert HostHealthMonitor.disk_usage(Path("/")) == (80 * 4096, 15 * 4096)
 
 
 class FakeMCPBus:

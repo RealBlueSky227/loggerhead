@@ -149,12 +149,44 @@ def test_sensor_type_change_retires_only_obsolete_alarms_and_live_readings(tmp_p
     service.set_sense_port(2, {"device": "hydros_triple"})
     service._poll_temperature(time.time())
     service.set_sense_port(1, {"device": "analog"})
-    for alarm_id in alarms[:3]:
+    for alarm_id in alarms[:4]:
         assert not service.state.alarms[alarm_id].active
-    for alarm_id in alarms[3:]:
+    for alarm_id in alarms[4:]:
         assert service.state.alarms[alarm_id].active
     assert "sense_port_1_temperature" not in service.status()["readings"]
     assert "water:sense_port_2_water" in service._active_audible_alarm_ids()
+
+
+def test_gpio_release_alarm_requires_reverified_ownership_and_retains_notification(tmp_path, monkeypatch) -> None:
+    service = make_service(tmp_path)
+    service.set_sense_port(2, {"device": "ds18b20"})
+    service.config.buzzer.alarm_enabled = False
+    alarm_id = "sensor:gpio:17:release"
+    service._activate_alarm(alarm_id, "Release refused", priority="high")
+    service._activate_alarm(alarm_id, "Release refused", priority="high")
+    sensor_id = "sense_port_2_temperature"
+    read = service._sensor_workers[sensor_id].spec.read
+    monkeypatch.setattr(service.temperature_reader, "verifies_runtime_overlay_ownership", lambda *_: False)
+    result = read(threading.Event())
+    reading = SensorWorkerSnapshot(sensor_id, "temperature", data_status="online", last_finished_monotonic=1,
+                                   metadata=result.metadata)
+    snapshots = {sensor_id: reading}
+    service._reconcile_one_wire_release_alarms(snapshots)
+    assert service.state.alarms[alarm_id].active
+    monkeypatch.setattr(service.temperature_reader, "verifies_runtime_overlay_ownership", lambda *_: True)
+    reading.metadata = read(threading.Event()).metadata
+    reading.data_status = "stale"
+    service._reconcile_one_wire_release_alarms(snapshots)
+    assert service.state.alarms[alarm_id].active
+    reading.data_status = "online"
+    service._reconcile_one_wire_release_alarms(snapshots)
+    service._reconcile_one_wire_release_alarms(snapshots)
+    assert not service.state.alarms[alarm_id].active
+    assert alarm_id not in service._active_audible_alarm_ids()
+    service.store.log_event("sensor", "New unrelated event")
+    events = service.status()["notifications"]
+    assert [event["category"] for event in events] == ["alarm_recovered", "alarm"]
+    assert "Release refused" in events[0]["payload"]
 
 
 def test_restart_reconciles_removed_sensor_alarms_without_losing_history(tmp_path) -> None:

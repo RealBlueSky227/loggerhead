@@ -853,6 +853,23 @@ class TemperatureReader:
             self._record_runtime_bus_from_overlay_result(None, result)
             return set(result.owned_gpios)
 
+    def verifies_runtime_overlay_ownership(self, bcm_pin: int, master_name: str) -> bool:
+        """Recheck release authority for a GPIO alarm after a successful conversion."""
+        if self.simulation:
+            return True
+        with self._kernel_lifecycle_lock:
+            verified = self._verified_kernel_buses.get(bcm_pin)
+            client = self._overlay_client
+            if not isinstance(client, HelperOneWireOverlayClient) or verified is None or verified.bus.master.name != master_name:
+                return False
+            try:
+                self._check_kernel_bus_lease(verified)
+                owned = client.verifies_owned_mapping(bcm_pin, master_name)
+                self._check_kernel_bus_lease(verified)
+            except HardwareUnavailable:
+                return False
+            return owned
+
     @staticmethod
     def _kernel_object_identity(path: Path) -> tuple:
         stat = path.stat()
@@ -2597,8 +2614,9 @@ class HostHealthMonitor:
             "memory_total": float(memory["total"]),
             "memory_active": float(memory["active"]),
             "memory_available": float(memory["available"]),
-            "disk_used": disk_used,
-            "disk_available": disk_available,
+            # Use new stream IDs because older Linux releases logged block counts.
+            "disk_used_bytes": disk_used,
+            "disk_available_bytes": disk_available,
             "uptime_seconds": self.uptime_seconds(),
         }
 
@@ -2606,7 +2624,7 @@ class HostHealthMonitor:
     def disk_usage(root: Path) -> tuple[float, float]:
         if hasattr(os, "statvfs"):
             stat = os.statvfs(root)
-            return float(stat.f_blocks - stat.f_bavail), float(stat.f_bavail)
+            return float((stat.f_blocks - stat.f_bfree) * stat.f_frsize), float(stat.f_bavail * stat.f_frsize)
         usage = shutil.disk_usage(root)
         return float(usage.used), float(usage.free)
 

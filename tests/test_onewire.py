@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from loggerhead.hardware import DiagnosticHalt
-from loggerhead.onewire import HelperOneWireOverlayClient, parse_dtoverlay_list
+from loggerhead.onewire import HelperOneWireOverlayClient, OneWireOverlayResult, parse_dtoverlay_list
 
 
 def load_helper_module():
@@ -241,6 +241,25 @@ def test_helper_activate_records_new_w1_bus_master(tmp_path, monkeypatch: pytest
 
     assert result["bus_master"] == "w1_bus_master10"
     assert status["owned_bus_masters"] == {"17": "w1_bus_master10"}
+
+
+def test_ownership_verification_rejects_stale_overlay_slot(tmp_path, monkeypatch) -> None:
+    state_path = tmp_path / "owned.json"
+    client = HelperOneWireOverlayClient(state_path=state_path)
+    status = OneWireOverlayResult.from_payload({
+        "action": "status", "ok": True,
+        "overlays": [{"index": 0, "name": "w1-gpio", "params": {"gpiopin": "17"}}],
+        "owned_bus_masters": {"17": "w1_bus_master1"},
+    })
+    monkeypatch.setattr(client, "status", lambda: status)
+    overlay = status.overlays[0].identity()
+    entry = {"overlay": overlay, "bus_master": "w1_bus_master1"}
+    overlay["index"] = 1
+    state_path.write_text(json.dumps({"owned_gpios": {"17": entry}}), encoding="utf-8")
+    assert not client.verifies_owned_mapping(17, "w1_bus_master1")
+    overlay["index"] = 0
+    state_path.write_text(json.dumps({"owned_gpios": {"17": entry}}), encoding="utf-8")
+    assert client.verifies_owned_mapping(17, "w1_bus_master1")
 
 
 def test_helper_release_refuses_unowned_active_overlay(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

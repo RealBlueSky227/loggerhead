@@ -144,6 +144,24 @@ try {
   await page.waitForFunction(() => document.getElementById("plot").layout.xaxis.ticktext.every(text => text.includes("EST")));
   assert.equal(calls.filter(url => url.includes("/api/history")).length, beforeZoom);
   assert.deepEqual(errors, []);
+  // Recovered faults remain visible in Notifications after leaving Active Alarms.
+  const diskKey = "health_disk_available_bytes";
+  await page.route("**/api/status", async route => {
+    const response = await route.fetch();
+    const status = await response.json();
+    status.readings[diskKey] = {id:diskKey,value:17_345_000_000,unit:""};
+    status.alarms["sensor:gpio:17:release"] = {active:false,priority:"high",message:"Release refused"};
+    status.notifications = [{ts:status.time,category:"alarm_recovered",message:"GPIO 17 recovered",
+      payload:JSON.stringify({fault:"Release refused"})}];
+    await route.fulfill({json:status});
+  });
+  await page.getByRole("button",{name:"Dashboard",exact:true}).click();
+  await page.locator("#notificationSummary").filter({hasText:"Notifications (1)"}).click();
+  assert.match(await page.locator("#notificationList").textContent(), /GPIO 17 recovered.*Release refused/);
+  assert.ok(!(await page.locator("#alarms").textContent()).includes("Release refused"));
+  await page.getByRole("button",{name:"Diagnostics",exact:true}).click();
+  assert.match(await page.locator("#healthGrid").textContent(), /17\.3 GB/);
+  await page.unroute("**/api/status");
   // Exercise the real configuration endpoint, worker registry and SQLite
   // catalog together. Only the fixture's temporary simulation is reachable.
   const configTab = page.getByRole("button", {name: "Config", exact: true});

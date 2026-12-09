@@ -1,3 +1,5 @@
+import {formatValue, measurementUnit} from "./format.mjs";
+
 const PLOTLY_URL = "/static/vendor/plotly-basic-4.1.2.min.js";
 const STORAGE_KEY = "loggerhead.plot.streams.v1";
 const CATALOG_TTL_MS = 30000;
@@ -78,9 +80,9 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
     const equipment = stream.startsWith("equipment.");
     const categorical = equipment || metadata.get(stream)?.kind === "categorical" ||
       points.some(point => typeof point.value === "string");
-    const unit = metadata.get(stream)?.unit || points.find(point => point.unit)?.unit ||
-      (stream.startsWith("ph.") ? "pH" : "Value");
-    const key = equipment ? "Equipment" : categorical ? stream : unit;
+    const unit = measurementUnit(stream, metadata.get(stream)?.unit || points.find(point => point.unit)?.unit) ||
+      (stream.startsWith("ph.") ? "pH" : "");
+    const key = equipment ? "Equipment" : categorical ? stream : unit || "Value";
     if (!groups.has(key)) groups.set(key, {key, categorical, labels: equipment ? ["OFF", "ON"] : []});
     const group = groups.get(key);
     const labels = points.map(point => point.unavailable ? null : equipment ? (Number(point.value) === 1 ? "ON" : "OFF") : String(point.value));
@@ -100,8 +102,8 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
       mode: points.length === 1 ? "markers" : "lines",
       marker: {size: 7}, line: {shape: categorical ? "hv" : "linear", width: 2},
       connectgaps: false,
-      hovertemplate: categorical ? "%{customdata}<br>%{y}<extra>%{fullData.name}</extra>" :
-        `%{customdata}<br>%{y:.3f} ${unit}<extra>%{fullData.name}</extra>`,
+      text: categorical ? labels : points.map(point => formatValue(point.value, {key:stream, unit})),
+      hovertemplate: "%{customdata}<br>%{text}<extra>%{fullData.name}</extra>",
     });
   }
   const height = Math.max(520, groups.size * 155 + 150);
@@ -123,6 +125,7 @@ export function buildFigure(series, catalog, lookback, timeZone = localZone()) {
     layout[axis] = {
       title: {text: group.categorical && group.key !== "Equipment" ? "Level" : group.key},
       automargin: true, gridcolor: "#26343c",
+      ...(group.key === "B" ? {tickformat: ".3s", ticksuffix: "B"} : {}),
       domain: [(groups.size - index - 1) / groups.size + gap, (groups.size - index) / groups.size],
       anchor: "x", uirevision: group.key,
       ...(group.categorical ? {type: "category", categoryorder: "array", categoryarray: group.labels} : {}),

@@ -4,6 +4,7 @@ import copy
 import logging
 import math
 import signal
+import sqlite3
 import threading
 import time
 import uuid
@@ -262,6 +263,7 @@ class LoggerheadService:
                 "simulation": self.simulation,
             }
         snapshot["events"] = self.store.recent_events(30)
+        snapshot["notifications"] = self.store.recent_alarm_events()
         return snapshot
 
     def performance_snapshot(self, *, stacks: bool = False) -> dict[str, Any]:
@@ -813,7 +815,10 @@ class LoggerheadService:
                         "Runtime overlay stack was disturbed during another SensePort transition; waiting for revalidation.",
                         configs=(previous_config, self.config),
                     )
-                if result.safe_input is not True:
+                self._resolve_alarm(f"sensor:gpio:{bcm_pin}:release", f"GPIO {bcm_pin} overlay release succeeded.")
+                if result.safe_input is True:
+                    self._resolve_alarm(f"sensor:gpio:{bcm_pin}:handoff", f"GPIO {bcm_pin} input handoff verified.")
+                else:
                     message = f"Kernel 1-Wire GPIO input handoff could not be verified on BCM {bcm_pin}. Check boot overlays and GPIO ownership."
                     LOGGER.critical(message)
                     self._activate_alarm(f"sensor:gpio:{bcm_pin}:handoff", message, priority="high")
@@ -990,6 +995,15 @@ class LoggerheadService:
             def read_temperature(stop: threading.Event, sensor=sensor, stale_after=stale_after) -> SensorReadResult:
                 del stale_after
                 value, metadata = self._read_temperature_with_metadata_threadsafe(sensor, stop_event=stop)
+                if metadata.get("crc_valid") is True:
+                    bcm_pin = metadata["bcm_pin"]
+                    with self._state_lock:
+                        alarm = self.state.alarms.get(f"sensor:gpio:{bcm_pin}:release")
+                        check_ownership = alarm is not None and alarm.active
+                    if check_ownership:
+                        metadata["overlay_ownership_verified"] = self.temperature_reader.verifies_runtime_overlay_ownership(
+                            bcm_pin, metadata["bus_master"]
+                        )
                 return SensorReadResult(sensor.id, "temperature", round(value, 3), "F", metadata=metadata)
 
             specs.append(
@@ -1354,6 +1368,7 @@ class LoggerheadService:
         with self._config_write_lock:
             self._supervise_sensor_workers()
             snapshots = self._sensor_worker_snapshots()
+            self._reconcile_one_wire_release_alarms(snapshots)
             with self._state_lock:
                 self._apply_sensor_worker_snapshots_locked(
                     snapshots, now, equipment_commands=equipment_commands, value_logs=value_logs,
@@ -1369,7 +1384,10 @@ class LoggerheadService:
         self.ato.tick(now)
         self.store.log_samples(value_logs)
         for category, message, metadata in events:
-            self.store.log_event(category, message, metadata)
+            if category == "alarm_recovered" and metadata is not None:
+                self._publish_alarm_event(category, message, metadata)
+            else:
+                self.store.log_event(category, message, metadata)
         self._sound_buzzer_if_needed(now)
         self._publish_telemetry()
         if now - self._last_polled_log >= self.config.database_poll_seconds:
@@ -1377,7 +1395,25 @@ class LoggerheadService:
             self._log_poll_snapshot(now)
         if self.store.prune_if_critical():
             self._activate_alarm("storage:disk", "Primary filesystem free space is below warning threshold.", priority="high")
+        else:
+            self._resolve_alarm("storage:disk", "Filesystem free space is above the warning threshold.")
         self._save_state()
+
+    def _reconcile_one_wire_release_alarms(self, snapshots: dict[str, SensorWorkerSnapshot]) -> None:
+        # A valid reading alone is insufficient: an externally managed overlay
+        # can read correctly while the helper still cannot release the pin.
+        for snapshot in snapshots.values():
+            if snapshot.data_status != "online" or snapshot.metadata.get("crc_valid") is not True:
+                continue
+            attempt = snapshot.last_finished_monotonic or snapshot.last_attempt_ts
+            if attempt <= self._sensor_last_applied_attempt.get(snapshot.sensor_id, 0):
+                continue
+            bcm_pin = snapshot.metadata.get("bcm_pin")
+            if bcm_pin in self._kernel_one_wire_pins and snapshot.metadata.get("overlay_ownership_verified") is True:
+                self._resolve_alarm(
+                    f"sensor:gpio:{bcm_pin}:release",
+                    f"GPIO {bcm_pin} overlay ownership verified and temperature readings restored.",
+                )
 
     def _apply_control_commands(self, commands: list[tuple[str, bool, str]]) -> None:
         for equipment_id, on, source in commands:
@@ -1424,8 +1460,8 @@ class LoggerheadService:
             alarm = AlertEvaluator.temperature_alarm(sensor, value, now)
             if alarm:
                 alarms.append(alarm)
-            elif f"temperature:{sensor.id}" in self.state.alarms:
-                self.state.alarms[f"temperature:{sensor.id}"].active = False
+            else:
+                self._resolve_alarm(f"temperature:{sensor.id}", f"{sensor.name} returned to its temperature range.", events=events)
             if sensor.assigned_equipment:
                 current = self.state.equipment.get(sensor.assigned_equipment, EquipmentState(sensor.assigned_equipment, False)).on
                 desired = ThermalController.evaluate(sensor, value, current)
@@ -1482,10 +1518,7 @@ class LoggerheadService:
             if alarm:
                 alarms.append(alarm)
             elif level == sensor.desired_state:
-                existing = self.state.alarms.get(f"water:{sensor.id}")
-                if existing and existing.active:
-                    existing.active = False
-                    events.append(("alarm", f"{sensor.name} returned to {level.value}.", {"id": sensor.id}))
+                self._resolve_alarm(f"water:{sensor.id}", f"{sensor.name} returned to {level.value}.", events=events)
             value_logs.append((f"water.{sensor.id}", level.value, "", snapshot.last_success_ts or now))
 
     def _apply_sensor_health_snapshot_locked(
@@ -1511,10 +1544,7 @@ class LoggerheadService:
         health.diagnostics = dict(snapshot.metadata)
         alarm_id = f"sensor:{snapshot.sensor_id}"
         if snapshot.status == "online":
-            existing = self.state.alarms.get(alarm_id)
-            if existing and existing.active:
-                existing.active = False
-                events.append(("sensor", f"{snapshot.sensor_id} recovered.", {"id": snapshot.sensor_id, "status": "online"}))
+            self._resolve_alarm(alarm_id, f"{snapshot.sensor_id} recovered.", events=events)
             return
         if snapshot.status in {"initializing", "starting"}:
             return
@@ -1717,17 +1747,46 @@ class LoggerheadService:
     def _register_alarm(self, alarm) -> None:
         with self._state_lock:
             existing = self.state.alarms.get(alarm.id)
+            started = not existing or not existing.active
+            severity_changed = existing is not None and existing.active and existing.priority != alarm.priority
             if existing and existing.active:
                 alarm.first_seen = existing.first_seen
                 alarm.last_notified = existing.last_notified
             self.state.alarms[alarm.id] = alarm
-        self.mqtt.publish(f"alerts/{alarm.id}", {"active": True, "message": alarm.message, "priority": alarm.priority.value})
+        if started or severity_changed:
+            self._publish_alarm_event("alarm", alarm.message, {"id": alarm.id, "priority": alarm.priority.value})
+        else:
+            self.mqtt.publish(f"alerts/{alarm.id}", {"active": True, "message": alarm.message, "priority": alarm.priority.value})
         if not self.config.buzzer.alarm_enabled:
             return
         if self.notifications.should_send(alarm.id, 300):
             self._notify("Loggerhead alarm", alarm.message)
             alarm.last_notified = time.time()
-            self.store.log_event("alarm", alarm.message, {"priority": alarm.priority.value})
+
+    def _resolve_alarm(
+        self, alarm_id: str, message: str, *, events: list[tuple[str, str, dict[str, Any] | None]] | None = None,
+    ) -> None:
+        with self._state_lock:
+            alarm = self.state.alarms.get(alarm_id)
+            if alarm is None or not alarm.active:
+                return
+            alarm.active = False
+            self._restart_suppressed_alarm_ids.discard(alarm_id)
+            self.notifications.last_sent.pop(alarm_id, None)
+            details = {"id": alarm.id, "priority": alarm.priority.value, "fault": alarm.message, "first_seen": alarm.first_seen}
+        if events is not None:
+            events.append(("alarm_recovered", message, details))
+        else:
+            self._publish_alarm_event("alarm_recovered", message, details)
+
+    def _publish_alarm_event(self, category: str, message: str, details: dict[str, Any]) -> None:
+        try:
+            self.store.log_event(category, message, details)
+        except sqlite3.Error:
+            LOGGER.exception("Could not record %s for %s.", category, details["id"])
+        self.mqtt.publish(f"alerts/{details['id']}", {
+            "active": category == "alarm", "message": message, "priority": details["priority"],
+        })
 
     def _activate_alarm(self, alarm_id: str, message: str, *, priority: str = "warning") -> None:
         from .hardware import AlarmPriority

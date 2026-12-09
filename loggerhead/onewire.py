@@ -183,6 +183,23 @@ class HelperOneWireOverlayClient:
                 self._status_expires = time.monotonic() + self._status_cache_seconds
             return result
 
+    def verifies_owned_mapping(self, gpio: int, master_name: str) -> bool:
+        """Require the same live overlay identity that the release helper checks."""
+        with self._status_lock:
+            try:
+                status = self.status()
+                state = json.loads(self._state_path.read_text(encoding="utf-8"))
+                entry = state["owned_gpios"][str(gpio)]
+                overlays = [overlay for overlay in status.overlays if overlay.gpio == gpio]
+                return (
+                    len(overlays) == 1
+                    and entry["overlay"] == overlays[0].identity()
+                    and entry["bus_master"] == status.owned_bus_masters.get(gpio) == master_name
+                )
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+                LOGGER.debug("Could not verify release authority for BCM %s: %s", gpio, exc)
+                return False
+
     def verification_token(self) -> tuple | None:
         """Unprivileged evidence, not a helper call or a time-based lease."""
         return self._status_fingerprint()

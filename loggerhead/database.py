@@ -75,6 +75,10 @@ class TelemetryStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alarm_events_ts ON events(ts DESC) "
+                "WHERE category IN ('alarm', 'alarm_recovered')"
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS dosing_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL,
@@ -426,6 +430,14 @@ class TelemetryStore:
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute("SELECT ts, category, message, payload FROM events ORDER BY ts DESC LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
+
+    def recent_alarm_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT ts, category, message, payload FROM events "
+                "WHERE category IN ('alarm', 'alarm_recovered') ORDER BY ts DESC LIMIT ?", (limit,),
+            )
             return [dict(row) for row in rows]
 
 
