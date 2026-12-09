@@ -149,7 +149,12 @@ try {
   await page.route("**/api/status", async route => {
     const response = await route.fetch();
     const status = await response.json();
-    status.readings[diskKey] = {id:diskKey,value:17_345_000_000,unit:""};
+    for (const [id,value] of Object.entries({
+      [diskKey]:17_345_000_000, health_disk_used_bytes:7_720_000_000,
+      health_disk_used:3_121_828, health_disk_available:27_115_056,
+      health_memory_used_bytes:176_182_272, health_memory_available:271_465_472, health_memory_total:447_647_744,
+      health_swap_used_bytes:0, health_swap_available_bytes:446_689_280, health_swap_total_bytes:446_689_280,
+    })) status.readings[id] = {id,value,unit:""};
     status.alarms["sensor:gpio:17:release"] = {active:false,priority:"high",message:"Release refused"};
     status.notifications = [{ts:status.time,category:"alarm_recovered",message:"GPIO 17 recovered",
       payload:JSON.stringify({fault:"Release refused"})}];
@@ -160,7 +165,12 @@ try {
   assert.match(await page.locator("#notificationList").textContent(), /GPIO 17 recovered.*Release refused/);
   assert.ok(!(await page.locator("#alarms").textContent()).includes("Release refused"));
   await page.getByRole("button",{name:"Diagnostics",exact:true}).click();
-  assert.match(await page.locator("#healthGrid").textContent(), /17\.3 GB/);
+  const health = page.locator("#healthGrid");
+  assert.equal(await health.getByText("Disk",{exact:true}).count(),1);
+  assert.match(await health.textContent(), /7\.7 GB used17\.3 GB available/);
+  assert.match(await health.textContent(), /RAM176\.2 MB used271\.5 MB available · 447\.6 MB total/);
+  assert.match(await health.textContent(), /Swap0\.0 MB used446\.7 MB available · 446\.7 MB total/);
+  assert.doesNotMatch(await health.textContent(), /3,121,828|27,115,056/);
   await page.unroute("**/api/status");
   // Exercise the real configuration endpoint, worker registry and SQLite
   // catalog together. Only the fixture's temporary simulation is reachable.

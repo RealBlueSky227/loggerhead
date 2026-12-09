@@ -436,7 +436,7 @@ INDEX_HTML = r"""<!doctype html>
     </section>
   </main>
   <script type="module">
-    import {formatValue} from "/static/format.mjs";
+    import {formatCapacity, formatValue} from "/static/format.mjs";
     let status = {};
     let lastStatusAt = 0;
     let notificationSignature;
@@ -567,8 +567,21 @@ INDEX_HTML = r"""<!doctype html>
       return esc(formatValue(value, {key, unit}));
     }
     function renderDiagnostics() {
-      $("healthGrid").innerHTML = Object.values(status.readings).filter(r => r.id.startsWith("health_")).map(r =>
-        card(fieldLabel(r.id.slice(7)), formatValue(r.value, {key:r.id, unit:r.unit}))).join("");
+      const readings = status.readings;
+      const capacity = key => formatCapacity(readings[`health_${key}`]?.value, {minimumUnit:"MB"});
+      const usageCard = (label, used, available, total) => {
+        const usedText = capacity(used);
+        const availableText = capacity(available);
+        const detail = total ? `${availableText} available · ${capacity(total)} total` : `${availableText} available`;
+        return card(label, `${usedText} used`, "", detail);
+      };
+      $("healthGrid").innerHTML = [
+        card("CPU usage", formatValue(readings.health_cpu_percent?.value, {unit:"%"})),
+        usageCard("Disk", "disk_used_bytes", "disk_available_bytes"),
+        usageCard("RAM", "memory_used_bytes", "memory_available", "memory_total"),
+        usageCard("Swap", "swap_used_bytes", "swap_available_bytes", "swap_total_bytes"),
+        card("Uptime", formatValue(readings.health_uptime_seconds?.value, {key:"uptime_seconds"})),
+      ].join("");
       const grid = $("diagnosticGrid");
       const expanded = new Set([...grid.querySelectorAll("details[open]")].map(el => el.dataset.field));
       grid.innerHTML = Object.entries(status.diagnostics).map(([key, value]) => {

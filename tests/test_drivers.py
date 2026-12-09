@@ -32,6 +32,25 @@ def test_linux_disk_usage_reports_bytes(monkeypatch):
     assert HostHealthMonitor.disk_usage(Path("/")) == (80 * 4096, 15 * 4096)
 
 
+def test_linux_ram_and_swap_totals_are_converted_from_kibibytes(monkeypatch):
+    meminfo = "MemTotal: 400000 kB\nMemAvailable: 250000 kB\nActive: 100000 kB\nSwapTotal: 200000 kB\nSwapFree: 150000 kB"
+    original = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == Path("/proc/meminfo"):
+            return meminfo
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    health = HostHealthMonitor().snapshot()
+    assert health["memory_used_bytes"] == 150000 * 1024
+    assert health["memory_total"] == 400000 * 1024
+    assert health["memory_available"] == 250000 * 1024
+    assert health["swap_used_bytes"] == 50000 * 1024
+    assert health["swap_available_bytes"] == 150000 * 1024
+    assert health["swap_total_bytes"] == 200000 * 1024
+
+
 class FakeMCPBus:
     IODIRA = 0x00
     IODIRB = 0x01

@@ -94,6 +94,10 @@ class LoggerheadService:
         self._state_lock = threading.RLock()
         self.state_store = StateStore(data_dir / "state.json", state_lock=self._state_lock)
         self.state = self.state_store.load()
+        # Old Linux disk readings held filesystem blocks, with unknown block
+        # size. Keep their plot history and retire the persisted live cards.
+        for key in ("health_disk_used", "health_disk_available"):
+            self.state.readings.pop(key, None)
         self.buzzer = Buzzer(frequency_hz=self.config.buzzer.frequency_hz, simulation=simulation)
         self.relay_board = MCP23017RelayBoard(simulation=simulation)
         self.analog_reader = ADS1115AnalogReader(simulation=simulation)

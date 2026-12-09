@@ -3,6 +3,17 @@ const decimal = new Intl.NumberFormat(undefined, {minimumFractionDigits: 1, maxi
 const storageUnits = ["B", "kB", "MB", "GB", "TB", "PB"];
 const unitLabels = {F: "°F", C: "°C", "%": "%", us: "µs"};
 
+export function formatCapacity(bytes, {minimumUnit = "B"} = {}) {
+  if (!Number.isFinite(bytes)) return "—";
+  let index = storageUnits.indexOf(minimumUnit);
+  let scaled = bytes / 1000 ** index;
+  while (Math.abs(scaled) >= 1000 && index < storageUnits.length - 1) {
+    scaled /= 1000;
+    index += 1;
+  }
+  return `${decimal.format(scaled)} ${storageUnits[index]}`;
+}
+
 export function measurementUnit(key, unit = "") {
   if (unit) return unit;
   if (key.endsWith("_bytes") || /(?:^|[._])memory_(?:total|active|available)$/.test(key)) return "B";
@@ -26,15 +37,7 @@ export function formatValue(value, {key = "", unit = ""} = {}) {
   }
   if (key.endsWith("_monotonic")) return `${numbers.format(value)} s`;
   const measuredUnit = measurementUnit(key, unit);
-  if (measuredUnit === "B") {
-    let scaled = value;
-    let index = 0;
-    while (Math.abs(scaled) >= 1000 && index < storageUnits.length - 1) {
-      scaled /= 1000;
-      index += 1;
-    }
-    return `${decimal.format(scaled)} ${storageUnits[index]}`;
-  }
+  if (measuredUnit === "B") return formatCapacity(value);
   if (key.endsWith("uptime_seconds") && value >= 60) {
     const minutes = Math.floor(value / 60);
     const hours = Math.floor(minutes / 60);

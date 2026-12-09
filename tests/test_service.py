@@ -13,7 +13,7 @@ from loggerhead.hardware import STEPPERS, AlarmPriority, DiagnosticHalt, Equipme
 from loggerhead.onewire import OneWireOverlayResult, OneWireTemperatureReading
 from loggerhead.sensor_workers import SensorWorkerSnapshot
 from loggerhead.service import LoggerheadService
-from loggerhead.state import AlarmState, EquipmentState
+from loggerhead.state import AlarmState, EquipmentState, SensorReading
 
 
 def make_service(tmp_path) -> LoggerheadService:
@@ -187,6 +187,19 @@ def test_gpio_release_alarm_requires_reverified_ownership_and_retains_notificati
     events = service.status()["notifications"]
     assert [event["category"] for event in events] == ["alarm_recovered", "alarm"]
     assert "Release refused" in events[0]["payload"]
+
+
+def test_restart_removes_legacy_live_disk_counters_and_preserves_history(tmp_path) -> None:
+    service = make_service(tmp_path)
+    service.state.readings["health_disk_used"] = SensorReading("health_disk_used", 3121828, "")
+    service.state.readings["health_disk_used_bytes"] = SensorReading("health_disk_used_bytes", 7720000000, "")
+    service.store.log_value("health.disk_used", 3121828)
+    service._save_state()
+
+    restarted = make_service(tmp_path)
+    assert "health_disk_used" not in restarted.state.readings
+    assert restarted.state.readings["health_disk_used_bytes"].value == 7720000000
+    assert any(item["stream"] == "health.disk_used" for item in restarted.history_streams())
 
 
 def test_restart_reconciles_removed_sensor_alarms_without_losing_history(tmp_path) -> None:

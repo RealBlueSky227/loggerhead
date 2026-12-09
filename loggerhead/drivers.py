@@ -2614,6 +2614,10 @@ class HostHealthMonitor:
             "memory_total": float(memory["total"]),
             "memory_active": float(memory["active"]),
             "memory_available": float(memory["available"]),
+            "memory_used_bytes": float(max(0, memory["total"] - memory["available"])),
+            "swap_total_bytes": float(memory["swap_total"]),
+            "swap_available_bytes": float(memory["swap_free"]),
+            "swap_used_bytes": float(max(0, memory["swap_total"] - memory["swap_free"])),
             # Use new stream IDs because older Linux releases logged block counts.
             "disk_used_bytes": disk_used,
             "disk_available_bytes": disk_available,
@@ -2647,18 +2651,25 @@ class HostHealthMonitor:
 
     @staticmethod
     def memory() -> dict[str, int]:
-        result: dict[str, int] = {"total": 0, "active": 0, "available": 0}
+        fields = {
+            "MemTotal": "total",
+            "Active": "active",
+            "MemAvailable": "available",
+            "SwapTotal": "swap_total",
+            "SwapFree": "swap_free",
+        }
+        result = dict.fromkeys(fields.values(), 0)
         try:
-            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-                key, value = line.split(":", 1)
-                if key == "MemTotal":
-                    result["total"] = int(value.split()[0]) * 1024
-                elif key == "Active":
-                    result["active"] = int(value.split()[0]) * 1024
-                elif key == "MemAvailable":
-                    result["available"] = int(value.split()[0]) * 1024
-        except Exception:
-            pass
+            lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return result
+        for line in lines:
+            key, _, value = line.partition(":")
+            if key in fields:
+                try:
+                    result[fields[key]] = int(value.split()[0]) * 1024
+                except (IndexError, ValueError):
+                    continue
         return result
 
     @staticmethod
